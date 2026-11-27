@@ -11,9 +11,15 @@ import {
 } from '../types';
 import { getPostgrestBaseUrl, isPostgrestEnabled, getPostgrestHeaders } from './postgrestConfig';
 
+export const POSTGREST_AUTH_ERROR_MESSAGE =
+  '認証エラー (HTTP 401): データ同期設定でAuth Tokenを設定してください。';
+
 export function formatPostgrestError(status: number, errText: string, tableName: string): string {
-  if (errText.includes('42501') || errText.includes('permission denied') || status === 401) {
-    return `Synology PostgreSQL権限不足 (HTTP ${status} / 42501: permission denied for ${tableName})。\nAdminer (https://micchy.synology.me:9944/?pgsql=postgre) で以下のSQLを実行してください:\nGRANT USAGE ON SCHEMA api TO public;\nGRANT ALL ON ALL TABLES IN SCHEMA api TO public;\nGRANT ALL ON ALL SEQUENCES IN SCHEMA api TO public;`;
+  if (status === 401) {
+    return POSTGREST_AUTH_ERROR_MESSAGE;
+  }
+  if (errText.includes('42501') || errText.includes('permission denied')) {
+    return `権限エラー (HTTP ${status} / ${tableName}): データ同期設定でAuth Tokenが正しく設定されているかご確認ください。`;
   }
   return `HTTP ${status}: ${errText}`;
 }
@@ -118,9 +124,9 @@ export async function fetchMasterNyansFromPostgrest(): Promise<MasterNyanCharact
   try {
     const res = await fetch(`${baseUrl}/master_nyans?order=no.asc`, {
       method: 'GET',
-      headers: {
+      headers: getPostgrestHeaders({
         'Accept': 'application/json',
-      },
+      }),
     });
     if (!res.ok) {
       console.warn(`[PostgREST] Failed to fetch master_nyans: HTTP ${res.status}`);
@@ -140,7 +146,7 @@ export async function fetchMasterAsobiFromPostgrest(): Promise<KenchikoAsobi[] |
   const baseUrl = getPostgrestBaseUrl();
   try {
     const res = await fetch(`${baseUrl}/master_asobi?order=sort_order.asc`, {
-      headers: { 'Accept': 'application/json' },
+      headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
     });
     if (!res.ok) return null;
     const data: RawPostgrestAsobi[] = await res.json();
@@ -166,8 +172,8 @@ export async function fetchMasterOuenFromPostgrest(): Promise<{
   const baseUrl = getPostgrestBaseUrl();
   try {
     const [catRes, itemRes] = await Promise.all([
-      fetch(`${baseUrl}/master_ouen_categories?order=sort_order.asc`, { headers: { 'Accept': 'application/json' } }),
-      fetch(`${baseUrl}/master_ouen_items?order=sort_order.asc`, { headers: { 'Accept': 'application/json' } }),
+      fetch(`${baseUrl}/master_ouen_categories?order=sort_order.asc`, { headers: getPostgrestHeaders({ 'Accept': 'application/json' }) }),
+      fetch(`${baseUrl}/master_ouen_items?order=sort_order.asc`, { headers: getPostgrestHeaders({ 'Accept': 'application/json' }) }),
     ]);
 
     if (!catRes.ok || !itemRes.ok) return null;
@@ -189,7 +195,7 @@ export async function fetchMasterSettingsFromPostgrest(): Promise<Record<string,
   const baseUrl = getPostgrestBaseUrl();
   try {
     const res = await fetch(`${baseUrl}/master_settings`, {
-      headers: { 'Accept': 'application/json' },
+      headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
     });
     if (!res.ok) return null;
     const list: { key: string; value: any }[] = await res.json();
@@ -208,7 +214,7 @@ export async function fetchStoryFromPostgrest(nyanId: number): Promise<NyankoSto
   const baseUrl = getPostgrestBaseUrl();
   try {
     const res = await fetch(`${baseUrl}/master_stories?id=eq.${nyanId}`, {
-      headers: { 'Accept': 'application/json' },
+      headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
     });
     if (!res.ok) return null;
     const list: RawPostgrestStory[] = await res.json();
@@ -252,7 +258,7 @@ export async function fetchStoriesMetaFromPostgrest(): Promise<{
   const baseUrl = getPostgrestBaseUrl();
   try {
     const res = await fetch(`${baseUrl}/master_stories?select=id,name,kana,motif,week_info,updated_at&order=id.asc`, {
-      headers: { 'Accept': 'application/json' },
+      headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
     });
     if (!res.ok) return null;
     const list: any[] = await res.json();
@@ -920,13 +926,13 @@ export async function deleteStoryFromPostgrest(
   try {
     const res = await fetch(`${baseUrl}/master_stories?id=eq.${nyanId}`, {
       method: 'DELETE',
-      headers: {
+      headers: getPostgrestHeaders({
         'Accept': 'application/json',
-      },
+      }),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      return { success: false, error: `HTTP ${res.status}: ${errText}` };
+      return { success: false, error: formatPostgrestError(res.status, errText, 'master_stories') };
     }
     return { success: true };
   } catch (err: any) {
@@ -1023,7 +1029,7 @@ export async function testSynologyConnection(): Promise<SynologyConnectionInfo> 
   try {
     const res = await fetch(`${baseUrl}/master_nyans?limit=1`, {
       method: 'GET',
-      headers: { 'Accept': 'application/json' },
+      headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
     });
     if (res.ok) {
       lastSynologyStatus = {
@@ -1034,12 +1040,15 @@ export async function testSynologyConnection(): Promise<SynologyConnectionInfo> 
         error: undefined,
       };
     } else {
+      const errText = await res.text().catch(() => '');
       lastSynologyStatus = {
         ...lastSynologyStatus,
         online: false,
         endpoint: baseUrl,
         lastChecked: Date.now(),
-        error: `HTTP ${res.status} ${res.statusText}`,
+        error: res.status === 401
+          ? POSTGREST_AUTH_ERROR_MESSAGE
+          : `HTTP ${res.status} ${res.statusText || errText}`.trim(),
       };
     }
   } catch (err: any) {

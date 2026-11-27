@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Settings, RotateCcw, User, Check, X, AlertTriangle, Sparkles, RefreshCw, FileSpreadsheet, ExternalLink, ShieldCheck, Database, HelpCircle, Server, Cloud } from 'lucide-react';
+import { Settings, RotateCcw, User, Check, X, AlertTriangle, Sparkles, RefreshCw, FileSpreadsheet, ExternalLink, ShieldCheck, Database, HelpCircle, Server, Cloud, KeyRound, Trash2 } from 'lucide-react';
 import { getActiveUserId, setActiveUserId, isSystemUserId, sanitizeUserId } from '../services/userService';
 import {
   getSavedGoogleDocUrl,
@@ -14,8 +14,20 @@ import {
   recordCloudSyncTime,
   subscribeCloudConnectionStatus,
   syncSaveDataToCloud,
+  testFirebaseConnection,
 } from '../services/cloudSync';
+import { getPostgrestAuthToken, setPostgrestAuthToken } from '../services/postgrestConfig';
+import { clearPostgrestAuthError } from '../services/postgrestUserService';
 import { NyanCharacter, GameSaveData } from '../types';
+
+function maskAuthTokenPreview(token: string): string {
+  const trimmed = token.trim();
+  if (!trimmed) return '';
+  if (trimmed.length >= 12) {
+    return `••••••••${trimmed.slice(-4)}`;
+  }
+  return '••••••••';
+}
 
 interface UserSettingsModalProps {
   onClose: () => void;
@@ -50,6 +62,12 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
   const [lastCloudSyncTime, setLastCloudSyncTime] = useState<number | null>(() => getLastCloudSyncTime());
   const [isCloudSyncing, setIsCloudSyncing] = useState(false);
   const [cloudSyncMessage, setCloudSyncMessage] = useState<string | null>(null);
+
+  // PostgREST Auth Token State (token itself is never pre-filled into the input)
+  const [authTokenInput, setAuthTokenInput] = useState<string>('');
+  const [savedTokenPreview, setSavedTokenPreview] = useState<string>(() => maskAuthTokenPreview(getPostgrestAuthToken()));
+  const [isSavingAuthToken, setIsSavingAuthToken] = useState(false);
+  const [authTokenMessage, setAuthTokenMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
   // Sheet URL State
   const [sheetUrl, setSheetUrl] = useState<string>(() => getSavedGoogleDocUrl());
@@ -149,7 +167,10 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       if (onSyncCloud) {
         await onSyncCloud();
       } else if (saveData) {
-        await syncSaveDataToCloud(saveData);
+        const res = await syncSaveDataToCloud(saveData);
+        if (!res.success) {
+          throw new Error(res.error || 'クラウド同期に失敗しました');
+        }
       } else {
         recordCloudSyncTime();
       }
@@ -161,6 +182,60 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
     } finally {
       setIsCloudSyncing(false);
     }
+  };
+
+  const handleSaveAuthToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = authTokenInput.trim();
+    if (!cleaned) {
+      setAuthTokenMessage({ type: 'error', text: 'Auth Tokenを入力してください。' });
+      return;
+    }
+
+    setIsSavingAuthToken(true);
+    setAuthTokenMessage(null);
+    try {
+      setPostgrestAuthToken(cleaned);
+      clearPostgrestAuthError();
+      setSavedTokenPreview(maskAuthTokenPreview(getPostgrestAuthToken()));
+      setAuthTokenInput('');
+
+      // Re-verify connection immediately without page reload
+      const testRes = await testFirebaseConnection();
+      if (testRes.success) {
+        setAuthTokenMessage({
+          type: 'success',
+          text: 'Auth Tokenを保存し、認証を確認しました（再読み込みなしで即座に反映されています）。',
+        });
+      } else if (testRes.error && testRes.error.includes('401')) {
+        setAuthTokenMessage({
+          type: 'error',
+          text: 'Auth Tokenを保存しましたが、認証に失敗しました（HTTP 401）。トークンが正しいかご確認ください。',
+        });
+      } else {
+        setAuthTokenMessage({
+          type: 'info',
+          text: 'Auth Tokenを保存しました（次回以降のAPIリクエストに再読み込みなしで反映されます）。',
+        });
+      }
+    } catch {
+      setAuthTokenMessage({
+        type: 'info',
+        text: 'Auth Tokenを保存しました（次回以降のAPIリクエストに再読み込みなしで反映されます）。',
+      });
+    } finally {
+      setIsSavingAuthToken(false);
+    }
+  };
+
+  const handleClearAuthToken = () => {
+    setPostgrestAuthToken('');
+    setSavedTokenPreview('');
+    setAuthTokenInput('');
+    setAuthTokenMessage({
+      type: 'info',
+      text: '保存されていたAuth Tokenを削除しました。',
+    });
   };
 
   const formatDate = (ts: number) => {
@@ -402,8 +477,82 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
               </button>
 
               {cloudSyncMessage && (
-                <p className="text-[11px] text-[#1B5E20] font-bold text-center mt-1.5 bg-[#E8F5E9] p-1.5 rounded-lg border border-[#A5D6A7] animate-fadeIn">
+                <p
+                  className={`text-[11px] font-bold text-center mt-1.5 p-1.5 rounded-lg border animate-fadeIn ${
+                    cloudSyncMessage.startsWith('❌')
+                      ? 'text-[#B92B1B] bg-[#FDF2F0] border-[#F5C7BD]'
+                      : 'text-[#1B5E20] bg-[#E8F5E9] border-[#A5D6A7]'
+                  }`}
+                >
                   {cloudSyncMessage}
+                </p>
+              )}
+            </div>
+
+            {/* PostgREST Auth Token Configuration */}
+            <div className="p-3 bg-white/85 rounded-xl border border-[#C8E6C9] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-black text-[#235836] flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-[#2E7D32] shrink-0" />
+                  <span>データ同期 Auth Token</span>
+                </span>
+                {savedTokenPreview ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#E8F5E9] text-[#1B5E20] border border-[#A5D6A7] flex items-center gap-1 shrink-0">
+                    <Check className="w-3 h-3" />
+                    設定済み ({savedTokenPreview})
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FFF3E0] text-[#B45309] border border-[#F5CBA7] shrink-0">
+                    未設定
+                  </span>
+                )}
+              </div>
+
+              <p className="text-[10px] text-[#4E7A5A] leading-relaxed">
+                セーブデータのクラウド読み書きには認証トークン（JWT）が必要です。保存すると再読み込みなしでAPI通信に即座に反映されます。
+              </p>
+
+              <form onSubmit={handleSaveAuthToken} className="flex items-center gap-1.5">
+                <input
+                  type="password"
+                  value={authTokenInput}
+                  onChange={(e) => setAuthTokenInput(e.target.value)}
+                  placeholder={savedTokenPreview ? '新しいトークンを入力（上書き）' : 'Auth Tokenを入力'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-[#BBDDC5] rounded-lg text-[#2E2824] font-mono focus:outline-none focus:border-[#2E7D32]"
+                />
+                <button
+                  type="submit"
+                  disabled={isSavingAuthToken}
+                  className="px-3 py-1.5 bg-[#2E7D32] hover:bg-[#235836] text-white text-xs font-bold rounded-lg transition shadow-xs disabled:opacity-60 shrink-0 cursor-pointer"
+                >
+                  {isSavingAuthToken ? '確認中...' : '保存'}
+                </button>
+                {savedTokenPreview && (
+                  <button
+                    type="button"
+                    onClick={handleClearAuthToken}
+                    disabled={isSavingAuthToken}
+                    title="保存済みトークンを削除"
+                    className="p-1.5 bg-[#FAF8F4] hover:bg-[#FEECE8] text-[#7A726A] hover:text-[#B92B1B] border border-[#DDD7C8] rounded-lg transition shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </form>
+
+              {authTokenMessage && (
+                <p
+                  className={`text-[11px] font-bold p-2 rounded-lg border animate-fadeIn leading-relaxed ${
+                    authTokenMessage.type === 'error'
+                      ? 'text-[#B92B1B] bg-[#FDF2F0] border-[#F5C7BD]'
+                      : authTokenMessage.type === 'success'
+                        ? 'text-[#1B5E20] bg-[#E8F5E9] border-[#A5D6A7]'
+                        : 'text-[#3E3833] bg-[#F5F2EA] border-[#DDD7C8]'
+                  }`}
+                >
+                  {authTokenMessage.text}
                 </p>
               )}
             </div>

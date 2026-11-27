@@ -196,7 +196,7 @@ export const SynologyStatusModal: React.FC<SynologyStatusModalProps> = ({ onClos
               Adminer DB管理ツール
             </span>
             <a
-              href="https://micchy.synology.me:9944/?pgsql=postgre"
+              href="https://micchy.synology.me:9944"
               target="_blank"
               rel="noopener noreferrer"
               className="text-emerald-700 hover:text-emerald-900 font-bold flex items-center gap-1 hover:underline"

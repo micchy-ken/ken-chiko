@@ -199,7 +199,7 @@ export async function fetchGlobalMasterDataWithStatus(_forceAll: boolean = false
       return {
         success: true,
         data: postgrestData,
-        sourceDoc: 'Synology PostgreSQL (micchy.synology.me)',
+        sourceDoc: 'Synology PostgreSQL',
         bytesRead: 0,
         estimatedReads: 0,
       };

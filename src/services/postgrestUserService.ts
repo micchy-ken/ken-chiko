@@ -1,6 +1,6 @@
 import { GameSaveData, DiaryEntry } from '../types';
 import { getPostgrestBaseUrl, isPostgrestEnabled, getPostgrestHeaders } from './postgrestConfig';
-import { formatPostgrestError } from './postgrestMasterService';
+import { formatPostgrestError, POSTGREST_AUTH_ERROR_MESSAGE } from './postgrestMasterService';
 
 export interface UserSaveRecord {
   user_id: string;
@@ -14,6 +14,38 @@ export interface UserSaveRecord {
   raw_save?: any;
 }
 
+let lastPostgrestAuthError: string | null = null;
+const postgrestAuthErrorListeners = new Set<(error: string | null) => void>();
+
+export function getPostgrestAuthError(): string | null {
+  return lastPostgrestAuthError;
+}
+
+export function clearPostgrestAuthError(): void {
+  if (lastPostgrestAuthError !== null) {
+    lastPostgrestAuthError = null;
+    postgrestAuthErrorListeners.forEach((cb) => {
+      try { cb(null); } catch {}
+    });
+  }
+}
+
+export function reportPostgrestAuthError(message: string = POSTGREST_AUTH_ERROR_MESSAGE): void {
+  if (lastPostgrestAuthError !== message) {
+    lastPostgrestAuthError = message;
+    postgrestAuthErrorListeners.forEach((cb) => {
+      try { cb(message); } catch {}
+    });
+  }
+}
+
+export function subscribePostgrestAuthError(listener: (error: string | null) => void): () => void {
+  postgrestAuthErrorListeners.add(listener);
+  return () => {
+    postgrestAuthErrorListeners.delete(listener);
+  };
+}
+
 /**
  * Fetch user save progress from Synology PostgreSQL
  */
@@ -25,16 +57,22 @@ export async function fetchUserSaveFromPostgrest(userId: string): Promise<UserSa
   try {
     const res = await fetch(`${baseUrl}/user_saves?user_id=eq.${cleanId}&limit=1`, {
       method: 'GET',
-      headers: {
+      headers: getPostgrestHeaders({
         'Accept': 'application/json',
-      },
+      }),
     });
 
     if (!res.ok) {
-      console.warn(`[Synology] Failed to fetch user save for ${userId}: HTTP ${res.status}`);
+      if (res.status === 401) {
+        reportPostgrestAuthError(POSTGREST_AUTH_ERROR_MESSAGE);
+        console.warn(`[Synology] ${POSTGREST_AUTH_ERROR_MESSAGE} (user_saves read: ${userId})`);
+      } else {
+        console.warn(`[Synology] Failed to fetch user save for ${userId}: HTTP ${res.status}`);
+      }
       return null;
     }
 
+    clearPostgrestAuthError();
     const rows: UserSaveRecord[] = await res.json();
     if (!rows || rows.length === 0) {
       console.log(`[Synology] No existing save record found for user "${userId}".`);
@@ -55,7 +93,7 @@ export async function fetchUserSaveFromPostgrest(userId: string): Promise<UserSa
 export async function saveUserSaveToPostgrest(
   userId: string,
   saveData: GameSaveData
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; status?: number }> {
   if (!isPostgrestEnabled() || !userId) {
     return { success: false, error: 'PostgREST disabled or invalid user ID' };
   }
@@ -114,12 +152,17 @@ export async function saveUserSaveToPostgrest(
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      const formattedError = formatPostgrestError(res.status, errText, 'user_saves');
+      if (res.status === 401) {
+        reportPostgrestAuthError(formattedError);
+      }
       console.warn(`[Synology] Save failed for ${userId}: HTTP ${res.status} - ${errText}`);
-      return { success: false, error: formatPostgrestError(res.status, errText, 'user_saves') };
+      return { success: false, error: formattedError, status: res.status };
     }
 
+    clearPostgrestAuthError();
     console.log(`[Synology] 💾 ユーザー "${userId}" のセーブデータをSynology PostgreSQLに正常保存しました`);
-    return { success: true };
+    return { success: true, status: res.status };
   } catch (err: any) {
     console.error(`[Synology] Error saving user data for ${userId}:`, err);
     return { success: false, error: err?.message || String(err) };
@@ -142,10 +185,16 @@ export async function fetchAllUsersFromPostgrest(): Promise<UserSaveRecord[]> {
     });
 
     if (!res.ok) {
-      console.warn(`[Synology] Failed to fetch all user saves: HTTP ${res.status}`);
+      if (res.status === 401) {
+        reportPostgrestAuthError(POSTGREST_AUTH_ERROR_MESSAGE);
+        console.warn(`[Synology] ${POSTGREST_AUTH_ERROR_MESSAGE} (user_saves list)`);
+      } else {
+        console.warn(`[Synology] Failed to fetch all user saves: HTTP ${res.status}`);
+      }
       return [];
     }
 
+    clearPostgrestAuthError();
     const rows: UserSaveRecord[] = await res.json();
     return Array.isArray(rows) ? rows : [];
   } catch (err) {
@@ -157,7 +206,7 @@ export async function fetchAllUsersFromPostgrest(): Promise<UserSaveRecord[]> {
 /**
  * Delete a user save record from Synology PostgreSQL
  */
-export async function deleteUserFromPostgrest(userId: string): Promise<{ success: boolean; error?: string }> {
+export async function deleteUserFromPostgrest(userId: string): Promise<{ success: boolean; error?: string; status?: number }> {
   if (!isPostgrestEnabled() || !userId) {
     return { success: false, error: 'PostgREST disabled or invalid user ID' };
   }
@@ -175,11 +224,16 @@ export async function deleteUserFromPostgrest(userId: string): Promise<{ success
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      return { success: false, error: formatPostgrestError(res.status, errText, 'user_saves') };
+      const formattedError = formatPostgrestError(res.status, errText, 'user_saves');
+      if (res.status === 401) {
+        reportPostgrestAuthError(formattedError);
+      }
+      return { success: false, error: formattedError, status: res.status };
     }
 
+    clearPostgrestAuthError();
     console.log(`[Synology] 🗑️ ユーザー "${userId}" をSynology PostgreSQLから削除しました`);
-    return { success: true };
+    return { success: true, status: res.status };
   } catch (err: any) {
     console.error(`[Synology] Error deleting user ${userId}:`, err);
     return { success: false, error: err?.message || String(err) };
@@ -220,8 +274,13 @@ export async function saveSnapshotsToCloudDb(
     });
 
     if (res.ok) {
+      clearPostgrestAuthError();
       console.log(`[Synology] 📸 スナップショット ${snapshots.length}件をSynology PostgreSQLに永続化しました`);
       return true;
+    }
+    if (res.status === 401) {
+      reportPostgrestAuthError(POSTGREST_AUTH_ERROR_MESSAGE);
+      console.warn(`[Synology] ${POSTGREST_AUTH_ERROR_MESSAGE} (user_saves snapshot PATCH)`);
     }
   } catch (err) {
     console.warn(`[Synology] Error saving snapshots to cloud DB for ${userId}:`, err);

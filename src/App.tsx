@@ -67,7 +67,9 @@ import { TravelModal } from './components/TravelModal';
 import { DiaryView } from './components/DiaryView';
 import { DataSyncModal, AdminTab } from './components/DataSyncModal';
 import { UserSettingsModal } from './components/UserSettingsModal';
+import { AuthTokenPromptScreen } from './components/AuthTokenPromptScreen';
 import { TutorialModal } from './components/TutorialModal';
+import { getPostgrestAuthToken } from './services/postgrestConfig';
 import { OuenModal } from './components/OuenModal';
 import { GaraponModal } from './components/GaraponModal';
 import { InitialBonusModal } from './components/InitialBonusModal';
@@ -194,6 +196,19 @@ export default function App() {
     saveDataRef.current = saveData;
   }, [saveData]);
 
+  const [needsAuthToken, setNeedsAuthToken] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    const previewParam = params.get('preview');
+    const bdayParam = params.get('bday');
+    const isBirthdayPreview =
+      previewParam === 'birthday' ||
+      previewParam === '1' ||
+      bdayParam === '1' ||
+      bdayParam === 'true';
+    if (isBirthdayPreview) return false;
+    return !getPostgrestAuthToken();
+  });
   const [isLoadingFirebase, setIsLoadingFirebase] = useState<boolean>(true);
   const [isFirebaseSynced, setIsFirebaseSynced] = useState<boolean>(false);
   const [isQuotaLimited, setIsQuotaLimited] = useState<boolean>(false);
@@ -522,6 +537,8 @@ export default function App() {
 
   // 1. Initial Load from Firestore (Smooth startup: local backup first, then graceful delayed remote fetch)
   useEffect(() => {
+    if (needsAuthToken) return;
+
     setQuotaStatusCallback((exhausted) => {
       setIsQuotaLimited(exhausted);
     });
@@ -656,7 +673,7 @@ export default function App() {
       clearTimeout(fallbackTimer);
       unsubStatus();
     };
-  }, []);
+  }, [needsAuthToken]);
 
   const handleRetryMasterSync = async () => {
     setIsRetryingMasterSync(true);
@@ -2133,6 +2150,26 @@ export default function App() {
     );
   }
 
+  // Auth Token First-Run Gate: When no Auth Token is saved yet, guide user to the token input screen first
+  if (needsAuthToken && !isPreviewYumiBirthday) {
+    return (
+      <>
+        <PencilSketchFilters />
+        <AuthTokenPromptScreen
+          customImageUrl={saveData.kenchiko.customImageUrl || loadLocalKenchikoImage() || undefined}
+          onAuthenticated={() => {
+            setIsLoadingFirebase(true);
+            setNeedsAuthToken(false);
+          }}
+          onContinueOffline={() => {
+            setIsLoadingFirebase(true);
+            setNeedsAuthToken(false);
+          }}
+        />
+      </>
+    );
+  }
+
   // Loading Screen: Displayed during initial boot synchronization or user profile switching
   if (isLoadingFirebase || !isInitialSyncCompleted) {
     return (
@@ -2229,7 +2266,10 @@ export default function App() {
             onResetUserData={handleResetUserData}
             onSwitchUser={handleSwitchUser}
             onSyncCloud={async () => {
-              await syncSaveDataToCloud(saveDataRef.current);
+              const res = await syncSaveDataToCloud(saveDataRef.current);
+              if (!res.success) {
+                throw new Error(res.error || 'クラウド同期に失敗しました');
+              }
             }}
             onOpenTutorial={() => {
               setTutorialInitialStep(0);
@@ -2463,7 +2503,7 @@ export default function App() {
                   クラウド読込制限または未接続のため、端末内セーブで動作しています。お散歩・ねこずかん・ガラポン・思い出絵日記など、<strong>すべてのゲーム機能は支障なく通常通りプレイいただけます</strong>。
                 </p>
                 {connectionStatus.lastError && (
-                  <span className="block text-[10px] text-[#A66E38] font-mono mt-0.5 opacity-85 truncate max-w-xl">
+                  <span className="block text-[10px] text-[#A66E38] font-mono mt-0.5 opacity-95 break-words max-w-2xl">
                     詳細: {connectionStatus.lastError}
                   </span>
                 )}
@@ -2471,6 +2511,16 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2 self-end sm:self-auto shrink-0">
+              {connectionStatus.lastError && (connectionStatus.lastError.includes('401') || connectionStatus.lastError.includes('Auth Token')) && (
+                <button
+                  onClick={() => setShowUserSettingsModal(true)}
+                  className="flex items-center gap-1.5 bg-[#2E7D32] hover:bg-[#235836] text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow-xs transition cursor-pointer"
+                  title="設定画面を開いてAuth Tokenを入力"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>設定を開く</span>
+                </button>
+              )}
               <button
                 onClick={async () => {
                   setIsRetryingConnection(true);
@@ -2857,7 +2907,10 @@ export default function App() {
           onResetUserData={handleResetUserData}
           onSwitchUser={handleSwitchUser}
           onSyncCloud={async () => {
-            await syncSaveDataToCloud(saveDataRef.current);
+            const res = await syncSaveDataToCloud(saveDataRef.current);
+            if (!res.success) {
+              throw new Error(res.error || 'クラウド同期に失敗しました');
+            }
           }}
           onOpenTutorial={() => {
             setTutorialInitialStep(0);

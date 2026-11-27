@@ -43,13 +43,17 @@ import {
   deleteSingleMasterOuenCategoryFromPostgrest,
   saveSingleMasterNyanToPostgrest,
   deleteSingleMasterNyanFromPostgrest,
+  POSTGREST_AUTH_ERROR_MESSAGE,
 } from './postgrestMasterService';
 import {
   fetchUserSaveFromPostgrest,
   saveUserSaveToPostgrest,
   deleteUserFromPostgrest,
+  getPostgrestAuthError,
+  clearPostgrestAuthError,
+  reportPostgrestAuthError,
 } from './postgrestUserService';
-import { getPostgrestBaseUrl, isPostgrestEnabled } from './postgrestConfig';
+import { getPostgrestBaseUrl, isPostgrestEnabled, getPostgrestHeaders } from './postgrestConfig';
 import { recordAuditLog } from './firestoreTrafficLogger';
 import { saveSnapshotIfAdvantageous } from './snapshotService';
 
@@ -563,14 +567,48 @@ export async function testFirebaseConnection(
   try {
     const res = await fetch(`${getPostgrestBaseUrl()}/master_settings?limit=1`, {
       method: 'GET',
-      headers: { 'Accept': 'application/json' },
+      headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
     });
-    if (res.ok) {
-      return { success: true };
+    if (!res.ok) {
+      const errorMsg = res.status === 401 ? POSTGREST_AUTH_ERROR_MESSAGE : `HTTP ${res.status}`;
+      connectionStatus.isConnected = false;
+      connectionStatus.isOffline = true;
+      connectionStatus.lastError = errorMsg;
+      notifyStatusChange();
+      return { success: false, error: errorMsg };
     }
-    return { success: false, error: `HTTP ${res.status}` };
+
+    // If user_saves previously failed with 401, verify user_saves authentication as well
+    if (getPostgrestAuthError() || getActiveUserId()) {
+      const userCheckRes = await fetch(`${getPostgrestBaseUrl()}/user_saves?limit=1`, {
+        method: 'GET',
+        headers: getPostgrestHeaders({ 'Accept': 'application/json' }),
+      });
+      if (userCheckRes.status === 401) {
+        reportPostgrestAuthError(POSTGREST_AUTH_ERROR_MESSAGE);
+        connectionStatus.isConnected = false;
+        connectionStatus.isOffline = true;
+        connectionStatus.lastError = POSTGREST_AUTH_ERROR_MESSAGE;
+        notifyStatusChange();
+        return { success: false, error: POSTGREST_AUTH_ERROR_MESSAGE };
+      }
+      if (userCheckRes.ok) {
+        clearPostgrestAuthError();
+      }
+    }
+
+    connectionStatus.isConnected = true;
+    connectionStatus.isOffline = false;
+    connectionStatus.lastError = undefined;
+    notifyStatusChange();
+    return { success: true };
   } catch (err: any) {
-    return { success: false, error: err?.message || 'Synology接続エラー' };
+    const errorMsg = err?.message || 'Synology接続エラー';
+    connectionStatus.isConnected = false;
+    connectionStatus.isOffline = true;
+    connectionStatus.lastError = errorMsg;
+    notifyStatusChange();
+    return { success: false, error: errorMsg };
   }
 }
 
@@ -716,10 +754,34 @@ export async function fetchInitialCloudState(
 
     saveLocalBackup(reconstructed, activeUid);
 
+    const authError = activeUid ? getPostgrestAuthError() : null;
+    if (authError) {
+      connectionStatus.isConnected = false;
+      connectionStatus.isOffline = true;
+      connectionStatus.masterStatus = 'synced';
+      connectionStatus.lastError = authError;
+      notifyStatusChange();
+
+      return {
+        success: false,
+        data: reconstructed,
+        state: reconstructed,
+        masterChanged: false,
+        masterStatus: 'synced',
+        masterVersion: masterData?.version || 1,
+        isNewUser: !userRaw && !localBackup,
+        isOffline: true,
+        error: authError,
+        connectionMessage: authError,
+      };
+    }
+
     connectionStatus.isConnected = true;
     connectionStatus.isOffline = false;
     connectionStatus.masterStatus = 'synced';
+    connectionStatus.lastError = undefined;
     recordCloudSyncTime();
+    notifyStatusChange();
 
     return {
       success: true,
@@ -822,10 +884,20 @@ export async function syncSaveDataToCloud(
   try {
     const res = await saveUserSaveToPostgrest(activeUid, dataToSync);
     if (!res.success) {
+      if (res.status === 401) {
+        connectionStatus.isConnected = false;
+        connectionStatus.isOffline = true;
+        connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
+        notifyStatusChange();
+      }
       return { success: false, error: res.error };
     }
+    connectionStatus.isConnected = true;
+    connectionStatus.isOffline = false;
+    connectionStatus.lastError = undefined;
     recordAuditLog('WRITE', 'syncSaveDataToCloud', `user_saves/${activeUid}`);
     recordCloudSyncTime();
+    notifyStatusChange();
     return { success: true, timestamp: Date.now() };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Synology保存エラー' };
@@ -848,7 +920,18 @@ export async function saveOnUserAction(
 
   await saveUserSaveToPostgrest(activeUid, saveData).then((res) => {
     if (res?.success) {
+      if (connectionStatus.isOffline && connectionStatus.lastError) {
+        connectionStatus.isConnected = true;
+        connectionStatus.isOffline = false;
+        connectionStatus.lastError = undefined;
+        notifyStatusChange();
+      }
       recordCloudSyncTime();
+    } else if (res?.status === 401) {
+      connectionStatus.isConnected = false;
+      connectionStatus.isOffline = true;
+      connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
+      notifyStatusChange();
     }
   }).catch((e) => {
     console.warn('[SynologySync] saveOnUserAction background notice:', e);
@@ -871,6 +954,11 @@ export async function saveOnAppExit(
   await saveUserSaveToPostgrest(activeUid, saveData).then((res) => {
     if (res?.success) {
       recordCloudSyncTime();
+    } else if (res?.status === 401) {
+      connectionStatus.isConnected = false;
+      connectionStatus.isOffline = true;
+      connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
+      notifyStatusChange();
     }
   }).catch(() => {});
 }

@@ -64,6 +64,7 @@ import {
   DriveSyncResult,
 } from '../services/googleDriveFolderSync';
 import { getPostgrestAuthToken, setPostgrestAuthToken } from '../services/postgrestConfig';
+import { clearPostgrestAuthError } from '../services/postgrestUserService';
 import { estimateMasterPublishCost, WriteCostEstimate } from '../services/writeCostEstimator';
 import { GameMasterData } from '../types';
 import { INITIAL_ASOBI_LIST } from '../data/defaultAsobi';
@@ -3364,43 +3365,14 @@ export const DataSyncModal: React.FC<DataSyncModalProps> = ({
                           : 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       }`}>
                         <div className="whitespace-pre-wrap">{synologySaveNotice}</div>
-                        {(synologySaveNotice.includes('42501') || synologySaveNotice.includes('permission denied') || synologySaveNotice.includes('権限')) && (
-                          <div className="mt-3 p-3 bg-white border border-rose-300 rounded-xl space-y-2">
-                            <div className="text-[11px] font-bold text-rose-800 flex flex-wrap items-center justify-between gap-1.5">
-                              <span>🛠️ 解決手順: AdminerでPostgreSQL書き込み権限を付与してください</span>
-                              <a
-                                href="https://micchy.synology.me:9944/?pgsql=postgre"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-bold inline-flex items-center gap-1 shadow-sm"
-                              >
-                                Adminerを開く (ポート9944) <ExternalLink className="w-3 h-3" />
-                              </a>
+                        {(synologySaveNotice.includes('401') || synologySaveNotice.includes('Auth Token') || synologySaveNotice.includes('認証エラー')) && (
+                          <div className="mt-2.5 p-3 bg-white border border-rose-300 rounded-xl space-y-1">
+                            <div className="text-[11px] font-bold text-rose-800">
+                              🔑 データ同期設定でAuth Tokenを設定してください
                             </div>
                             <p className="text-[10px] text-[#6E645A] font-normal leading-relaxed">
-                              現在、Synology上のPostgreSQLにおいて anonymous（未認証）ユーザーのテーブル書き込み権限が制限されています。Adminerの「SQLコマンド」欄に以下を貼り付けて「実行」を押すと、即座に書き込みが可能になります：
+                              下の「PostgREST 認証トークン (JWT / API Key)」欄に有効なトークンを入力し、「保存」を押してから再度お試しください。
                             </p>
-                            <div className="relative">
-                              <pre className="p-2.5 bg-gray-900 text-emerald-400 font-mono text-[10.5px] rounded-lg overflow-x-auto select-all leading-relaxed">
-{`GRANT USAGE ON SCHEMA api TO public;
-GRANT ALL ON ALL TABLES IN SCHEMA api TO public;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA api TO public;
-ALTER DEFAULT PRIVILEGES IN SCHEMA api GRANT ALL ON TABLES TO public;
-ALTER DEFAULT PRIVILEGES IN SCHEMA api GRANT ALL ON SEQUENCES TO public;`}
-                              </pre>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  navigator.clipboard?.writeText(
-                                    "GRANT USAGE ON SCHEMA api TO public;\nGRANT ALL ON ALL TABLES IN SCHEMA api TO public;\nGRANT ALL ON ALL SEQUENCES IN SCHEMA api TO public;\nALTER DEFAULT PRIVILEGES IN SCHEMA api GRANT ALL ON TABLES TO public;\nALTER DEFAULT PRIVILEGES IN SCHEMA api GRANT ALL ON SEQUENCES TO public;"
-                                  );
-                                  alert("SQLをクリップボードにコピーしました！Adminerの「SQLコマンド」に貼り付けて実行してください。");
-                                }}
-                                className="absolute top-2 right-2 px-2 py-0.5 bg-white/20 hover:bg-white/30 text-white text-[10px] font-bold rounded shadow cursor-pointer"
-                              >
-                                コピー
-                              </button>
-                            </div>
                           </div>
                         )}
                       </div>
@@ -3431,6 +3403,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA api GRANT ALL ON SEQUENCES TO public;`}
                         type="button"
                         onClick={() => {
                           setPostgrestAuthToken(synologyToken);
+                          clearPostgrestAuthError();
                           setSynologySaveNotice('🔑 認証トークンをブラウザに保存しました');
                         }}
                         className="px-3.5 py-1.5 bg-[#4A4036] hover:bg-[#322A22] text-white text-xs font-bold rounded-xl cursor-pointer shadow-xs"
@@ -3452,7 +3425,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA api GRANT ALL ON SEQUENCES TO public;`}
                     <div className="p-3.5 bg-[#FAF8F4] rounded-2xl border border-[#DDD7C8] space-y-1">
                       <span className="text-[11px] font-bold text-[#7A726A] block">DB管理コンソール (Adminer)</span>
                       <a
-                        href="https://micchy.synology.me:9944/?pgsql=postgre"
+                        href="https://micchy.synology.me:9944"
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-xs text-emerald-700 hover:text-emerald-900 font-bold flex items-center gap-1 hover:underline"

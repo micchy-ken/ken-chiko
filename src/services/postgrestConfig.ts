@@ -62,7 +62,10 @@ export function getPostgrestHeaders(customHeaders: Record<string, string> = {}):
   };
   const token = getPostgrestAuthToken();
   if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+    const cleanToken = token.replace(/^Bearer\s+/i, '').trim();
+    if (cleanToken) {
+      headers['Authorization'] = `Bearer ${cleanToken}`;
+    }
   }
   return headers;
 }

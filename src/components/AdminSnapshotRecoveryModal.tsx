@@ -325,9 +325,13 @@ export const AdminSnapshotRecoveryModal: React.FC<AdminSnapshotRecoveryModalProp
       localStorage.setItem(localKey, JSON.stringify(mergedSave));
 
       // 4. Synology PostgREST へ即座にプッシュ同期
-      await saveUserSaveToPostgrest(userId, mergedSave).catch((err) => {
+      const syncRes = await saveUserSaveToPostgrest(userId, mergedSave).catch((err) => {
         console.warn('Synology PostgREST sync returned warning during restore:', err);
+        return { success: false, error: err?.message || String(err) };
       });
+      if (syncRes && !syncRes.success && syncRes.error) {
+        setActionMessage({ type: 'error', text: `ローカルには復旧しましたが、クラウド同期に失敗しました: ${syncRes.error}` });
+      }
 
       // 5. 復旧アクション自体のスナップショットも記録
       saveSnapshotIfAdvantageous(

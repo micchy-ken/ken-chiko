@@ -38,7 +38,8 @@ jobs:
 
       - name: Build Application
         env:
-          VITE_POSTGREST_URL: "https://micchy.synology.me:9943"
+          VITE_POSTGREST_URL: ${{ secrets.VITE_POSTGREST_URL }}
+          VITE_ADMINER_URL: ${{ secrets.VITE_ADMINER_URL }}
         run: npm run build
 
       - name: Setup Pages
