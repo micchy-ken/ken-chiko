@@ -368,6 +368,9 @@ export const YUMI_APOLOGY_POINTS = 1000;
 export const GIFT_ID_YUMI_BIRTHDAY_2026 = 'gift_yumi_birthday_karuchieratan_5tkt_20261101';
 export const YUMI_BIRTHDAY_TICKETS_COUNT = 5;
 
+export const GIFT_ID_CHRISTMAS_2026 = 'gift_christmas_bonus_1000pt_202612';
+export const CHRISTMAS_2026_POINTS = 1000;
+
 /**
  * 日本時間 (JST: UTC+9) での現在日時情報を取得する
  * ブラウザやサーバーのタイムゾーンに関係なく、厳密に日本時間を基準にして判定する。
@@ -380,6 +383,7 @@ export function getJSTDateInfo(timestamp: number = Date.now()): {
   minute: number;
   dateStr: string; // "YYYY-MM-DD"
   isYumiBirthdayTriggerTime: boolean; // 日本時間の2026年11月1日 00:00 以降
+  isChristmas2026TriggerTime: boolean; // 日本時間の2026年12月24日 00:00 以降
 } {
   // JST は UTC+9時間 (9 * 3600 * 1000 ms)
   const jstDate = new Date(timestamp + 9 * 60 * 60 * 1000);
@@ -396,6 +400,11 @@ export function getJSTDateInfo(timestamp: number = Date.now()): {
     year > 2026 ||
     (year === 2026 && (month > 11 || (month === 11 && day >= 1)));
 
+  // 2026年12月24日 (JST) 00:00 以降であればクリスマスボーナスのトリガー条件を満たす
+  const isChristmas2026TriggerTime =
+    year > 2026 ||
+    (year === 2026 && (month > 12 || (month === 12 && day >= 24)));
+
   return {
     year,
     month,
@@ -404,6 +413,7 @@ export function getJSTDateInfo(timestamp: number = Date.now()): {
     minute,
     dateStr,
     isYumiBirthdayTriggerTime,
+    isChristmas2026TriggerTime,
   };
 }
 

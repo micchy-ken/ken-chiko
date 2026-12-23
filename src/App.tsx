@@ -79,6 +79,7 @@ import { GaraponModal } from './components/GaraponModal';
 import { InitialBonusModal } from './components/InitialBonusModal';
 import { SpecialGiftModal } from './components/SpecialGiftModal';
 import { BirthdaySurpriseModal } from './components/BirthdaySurpriseModal';
+import { ChristmasBonusModal } from './components/ChristmasBonusModal';
 import { UserRewardState } from './types/rewards';
 import {
   claimDailyPetPoints,
@@ -90,6 +91,8 @@ import {
   YUMI_APOLOGY_POINTS,
   GIFT_ID_YUMI_BIRTHDAY_2026,
   YUMI_BIRTHDAY_TICKETS_COUNT,
+  GIFT_ID_CHRISTMAS_2026,
+  CHRISTMAS_2026_POINTS,
   getJSTDateInfo,
   hasClaimedSpecialGift,
   claimSpecialGift,
@@ -205,12 +208,18 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const previewParam = params.get('preview');
     const bdayParam = params.get('bday');
+    const xmasParam = params.get('xmas') || params.get('christmas');
     const isBirthdayPreview =
       previewParam === 'birthday' ||
       previewParam === '1' ||
       bdayParam === '1' ||
       bdayParam === 'true';
-    if (isBirthdayPreview) return false;
+    const isChristmasPreview =
+      previewParam === 'christmas' ||
+      previewParam === 'xmas' ||
+      xmasParam === '1' ||
+      xmasParam === 'true';
+    if (isBirthdayPreview || isChristmasPreview) return false;
     return !getPostgrestAuthToken();
   });
   const [isLoadingFirebase, setIsLoadingFirebase] = useState<boolean>(true);
@@ -313,6 +322,9 @@ export default function App() {
   const [showYumiBirthdayModal, setShowYumiBirthdayModal] = useState<boolean>(false);
   const [hasDismissedYumiBirthday, setHasDismissedYumiBirthday] = useState<boolean>(false);
   const [isPreviewYumiBirthday, setIsPreviewYumiBirthday] = useState<boolean>(false);
+  const [showChristmasBonusModal, setShowChristmasBonusModal] = useState<boolean>(false);
+  const [hasDismissedChristmasBonus, setHasDismissedChristmasBonus] = useState<boolean>(false);
+  const [isPreviewChristmasBonus, setIsPreviewChristmasBonus] = useState<boolean>(false);
   const [initialBonusInfo, setInitialBonusInfo] = useState<{
     discoveredCount: number;
     bonusAmount: number;
@@ -493,14 +505,20 @@ export default function App() {
         setActiveTab(tabParam);
       }
 
-      // Birthday preview trigger via URL params (?preview=birthday, ?bday=1, ?preview=1)
+      // Birthday & Christmas preview trigger via URL params
       const previewParam = params.get('preview');
       const bdayParam = params.get('bday');
+      const xmasParam = params.get('xmas') || params.get('christmas');
       const isBirthdayPreviewUrl =
         previewParam === 'birthday' ||
         previewParam === '1' ||
         bdayParam === '1' ||
         bdayParam === 'true';
+      const isChristmasPreviewUrl =
+        previewParam === 'christmas' ||
+        previewParam === 'xmas' ||
+        xmasParam === '1' ||
+        xmasParam === 'true';
 
       // Development / Admin console direct navigation
       // Triggers: ?dev=true, ?admin=true, ?admin=1, ?admin=asobi, ?modal=admin, ?mode=admin, ?tab=admin, ?tab=sync
@@ -516,7 +534,13 @@ export default function App() {
         tabParam === 'dev' ||
         tabParam === 'sync';
 
-      if (isBirthdayPreviewUrl) {
+      if (isChristmasPreviewUrl) {
+        setIsPreviewChristmasBonus(true);
+        setShowChristmasBonusModal(true);
+        setActiveTab('stage');
+        setIsStandaloneAdmin(false);
+        setShowSyncModal(false);
+      } else if (isBirthdayPreviewUrl) {
         // ログイン中のアカウント（LocalStorage）は一切変更せず、演出プレビューのみを起動する
         setIsPreviewYumiBirthday(true);
         setActiveTab('stage');
@@ -846,6 +870,89 @@ export default function App() {
     try {
       confetti({ particleCount: 80, spread: 100, origin: { y: 0.5 } });
     } catch {}
+  };
+
+  // Check and trigger 2026 Christmas Bonus Modal (+1,000pt, one-time per user from 2026-12-24 JST onwards)
+  useEffect(() => {
+    if (
+      !isInitialSyncCompleted ||
+      isDefaultUser ||
+      isStandaloneAdmin ||
+      showSyncModal ||
+      showTutorialModal ||
+      showInitialBonusModal ||
+      showYumiGiftModal ||
+      showYumiBirthdayModal ||
+      hasDismissedChristmasBonus
+    ) {
+      return;
+    }
+
+    const jstInfo = getJSTDateInfo();
+    if (!jstInfo.isChristmas2026TriggerTime) return;
+
+    const alreadyClaimed = hasClaimedSpecialGift(saveData.rewards, GIFT_ID_CHRISTMAS_2026);
+    if (!alreadyClaimed) {
+      setShowChristmasBonusModal(true);
+    }
+  }, [
+    isInitialSyncCompleted,
+    isDefaultUser,
+    isStandaloneAdmin,
+    showSyncModal,
+    showTutorialModal,
+    showInitialBonusModal,
+    showYumiGiftModal,
+    showYumiBirthdayModal,
+    hasDismissedChristmasBonus,
+    saveData.rewards,
+  ]);
+
+  // Handle Christmas 1,000pt Bonus Claim (strictly one-time via claimedSpecialGiftIds)
+  const handleClaimChristmasBonus = (openGarapon: boolean) => {
+    if (isPreviewChristmasBonus) {
+      setShowChristmasBonusModal(false);
+      setIsPreviewChristmasBonus(false);
+      setRewardToastMessage('🎄 クリスマスプレビュー確認完了（ポイントは加算されません）');
+      return;
+    }
+
+    const alreadyClaimed = hasClaimedSpecialGift(saveDataRef.current.rewards, GIFT_ID_CHRISTMAS_2026);
+    if (!alreadyClaimed) {
+      setSaveData((prev) => {
+        const res = claimSpecialGift(prev.rewards, GIFT_ID_CHRISTMAS_2026, CHRISTMAS_2026_POINTS);
+        if (!res.success) return prev;
+        const nextData: GameSaveData = {
+          ...prev,
+          rewards: res.updatedState,
+          lastSaved: Date.now(),
+        };
+        saveOnUserAction(nextData, true);
+        return nextData;
+      });
+    }
+
+    setShowChristmasBonusModal(false);
+    setHasDismissedChristmasBonus(true);
+
+    if (!alreadyClaimed) {
+      setRewardToastMessage(
+        `🎄 メリークリスマス！サンタけんちこから +${CHRISTMAS_2026_POINTS.toLocaleString()}pt を受け取りました🎁`
+      );
+      if (openGarapon) {
+        setShowGaraponModal(true);
+      }
+      try {
+        confetti({
+          particleCount: 95,
+          spread: 110,
+          origin: { y: 0.5 },
+          colors: ['#DC2626', '#16A34A', '#F59E0B', '#FDE047', '#FFFFFF'],
+        });
+      } catch {}
+    } else if (openGarapon) {
+      setShowGaraponModal(true);
+    }
   };
 
   // 11/1の誕生日特別イベント（ステージプロローグ演出）がアクティブかどうか
@@ -2082,6 +2189,7 @@ export default function App() {
     if (newUid) {
       clearUserCloudHydrated(newUid);
     }
+    setHasDismissedChristmasBonus(false);
     setCurrentUserId(newUid);
     setIsLoadingFirebase(true);
     fetchInitialFirebaseState()
@@ -2428,6 +2536,25 @@ export default function App() {
                 </span>
               )}
             </button>
+
+            {/* Christmas 1,000pt Unclaimed Quick Button */}
+            {!isDefaultUser &&
+              getJSTDateInfo().isChristmas2026TriggerTime &&
+              !hasClaimedSpecialGift(saveData.rewards, GIFT_ID_CHRISTMAS_2026) && (
+                <button
+                  onClick={() => {
+                    setHasDismissedChristmasBonus(false);
+                    setShowChristmasBonusModal(true);
+                  }}
+                  className="relative flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-black transition sketch-card-subtle bg-gradient-to-r from-[#FEF2F2] to-[#F0FDF4] hover:from-[#FEE2E2] hover:to-[#DCFCE7] text-[#B91C1C] border-2 border-[#DC2626] shadow-sm animate-bounce shrink-0 cursor-pointer"
+                  title="サンタけんちこからクリスマスボーナス（1,000pt）が届いています！タップして受け取る"
+                >
+                  <span className="text-sm">🎄</span>
+                  <span className="font-handwriting text-xs sm:text-sm font-black whitespace-nowrap">
+                    クリスマス (+1,000pt)
+                  </span>
+                </button>
+              )}
 
             {/* Yumi Unclaimed Special Gift Quick Button */}
             {currentUserId === 'yumi' && !hasClaimedSpecialGift(saveData.rewards, GIFT_ID_YUMI_APOLOGY) && (
@@ -3046,6 +3173,21 @@ export default function App() {
             setIsPreviewYumiBirthday(false);
           }}
           isPreview={isPreviewYumiBirthday}
+        />
+      )}
+
+      {/* Christmas 2026 Special 1,000pt Bonus Modal (Santa-hat Kenchiko) */}
+      {showChristmasBonusModal && (
+        <ChristmasBonusModal
+          isOpen={showChristmasBonusModal}
+          pointsAmount={CHRISTMAS_2026_POINTS}
+          onClaim={handleClaimChristmasBonus}
+          onClose={() => {
+            setShowChristmasBonusModal(false);
+            setHasDismissedChristmasBonus(true);
+            setIsPreviewChristmasBonus(false);
+          }}
+          isPreview={isPreviewChristmasBonus}
         />
       )}
 

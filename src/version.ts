@@ -4,8 +4,8 @@ export interface AppVersionInfo {
   releaseNotes?: string;
 }
 
-export const CURRENT_APP_VERSION = '2026.12.23-v1';
-export const CURRENT_BUILD_TIME = '2026-12-23 19:15';
+export const CURRENT_APP_VERSION = '2026.12.24-v1';
+export const CURRENT_BUILD_TIME = '2026-12-24 08:10';
 
 /**
  * Checks static /version.json hosted on the web server (Cost: 0 DB reads/writes)
