@@ -2,27 +2,111 @@
  * ChristmasBonusModal.tsx
  *
  * クリスマス特別ボーナス（1,000ポイント・1回限り）の配布モーダル。
- * サンタ帽をかぶったけんちこがプレゼントをお届けする演出。
+ * 管理画面で登録されたけんちこイラストにサンタ帽をかぶせてお届けする演出。
  */
 
 import React, { useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Gift, Sparkles, Dices, X, Snowflake } from 'lucide-react';
 import { GARAPON_COST } from '../types/rewards';
+import { loadLocalKenchikoImage } from '../services/imageCompression';
+import { getAssetUrl, ASSET_PATHS, handleImageError } from '../utils/assetPath';
 import confetti from '../utils/confetti';
-import santaKenchikoImg from '../assets/images/santa_kenchiko_gift_1798067175151.jpg';
 
 interface ChristmasBonusModalProps {
   isOpen: boolean;
   pointsAmount: number;
+  kenchikoImageUrl?: string;
   onClaim: (andOpenGarapon: boolean) => void;
   onClose: () => void;
   isPreview?: boolean;
 }
 
+/**
+ * 手描き風サンタ帽SVG（管理画面登録のけんちこイラストの頭上に自然に乗る設計）
+ */
+const HandDrawnSantaHat: React.FC<{ className?: string }> = ({ className = '' }) => (
+  <svg
+    viewBox="0 0 180 120"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <defs>
+      <linearGradient id="santaHatRed" x1="35" y1="10" x2="140" y2="95" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#EF4444" />
+        <stop offset="55%" stopColor="#DC2626" />
+        <stop offset="100%" stopColor="#991B1B" />
+      </linearGradient>
+      <linearGradient id="santaFurWhite" x1="15" y1="68" x2="128" y2="108" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#FFFFFF" />
+        <stop offset="75%" stopColor="#FAF6F0" />
+        <stop offset="100%" stopColor="#E7E0D6" />
+      </linearGradient>
+    </defs>
+
+    {/* 垂れ下がる赤い三角帽本体 */}
+    <path
+      d="M28 84 C32 46, 56 14, 96 14 C128 14, 150 38, 156 76 C158 84, 149 87, 144 82 C136 74, 128 58, 114 54 C118 66, 120 76, 119 85 Z"
+      fill="url(#santaHatRed)"
+      stroke="#2E2824"
+      strokeWidth="3.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+
+    {/* 帽子のやわらかい立体ハイライトと折り目線 */}
+    <path
+      d="M46 70 C52 44, 68 27, 94 25"
+      stroke="#FCA5A5"
+      strokeWidth="4"
+      strokeLinecap="round"
+      opacity="0.55"
+    />
+    <path
+      d="M104 42 C116 44, 127 52, 134 62"
+      stroke="#7F1D1D"
+      strokeWidth="2.5"
+      strokeLinecap="round"
+      opacity="0.45"
+    />
+
+    {/* 先端のもこもこ白いポンポン */}
+    <path
+      d="M148 74 C153 69, 163 70, 167 76 C173 80, 173 90, 167 95 C164 102, 153 103, 147 98 C140 97, 136 89, 139 82 C140 76, 144 73, 148 74 Z"
+      fill="url(#santaFurWhite)"
+      stroke="#2E2824"
+      strokeWidth="3.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <circle cx="151" cy="82" r="3" fill="#FFFFFF" opacity="0.9" />
+
+    {/* 頭に沿うもこもこ白いファーのふち */}
+    <path
+      d="M18 90 C14 82, 20 73, 30 74 C36 68, 49 67, 56 72 C65 66, 79 66, 87 72 C96 67, 110 69, 115 76 C125 76, 131 85, 127 94 C124 102, 113 105, 105 101 C96 106, 82 106, 74 100 C64 106, 49 105, 42 99 C32 103, 20 99, 18 90 Z"
+      fill="url(#santaFurWhite)"
+      stroke="#2E2824"
+      strokeWidth="3.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+
+    {/* ファーのふんわりディテール線 */}
+    <path
+      d="M34 86 C39 83, 45 83, 49 86 M64 84 C70 81, 77 81, 82 84 M96 86 C102 84, 108 85, 112 88"
+      stroke="#D6CEC2"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
 export const ChristmasBonusModal: React.FC<ChristmasBonusModalProps> = ({
   isOpen,
   pointsAmount,
+  kenchikoImageUrl,
   onClaim,
   onClose,
   isPreview = false,
@@ -45,6 +129,11 @@ export const ChristmasBonusModal: React.FC<ChristmasBonusModalProps> = ({
   if (!isOpen) return null;
 
   const spinsCount = Math.floor(pointsAmount / GARAPON_COST);
+  const rawKenchikoImg =
+    kenchikoImageUrl ||
+    loadLocalKenchikoImage() ||
+    ASSET_PATHS.KIHON_NYAN_TRANSPARENT;
+  const activeKenchikoImg = getAssetUrl(rawKenchikoImg);
 
   const handleClaim = (openGarapon: boolean) => {
     try {
@@ -109,23 +198,41 @@ export const ChristmasBonusModal: React.FC<ChristmasBonusModalProps> = ({
             </h2>
 
             <p className="text-xs sm:text-sm font-handwriting text-[#5A524A] leading-relaxed">
-              サンタ帽をかぶったけんちこから、クリスマスプレゼントが届いたよ🎁
+              サンタ帽のけんちこから、クリスマスプレゼントが届いたよ🎁
             </p>
           </div>
 
-          {/* Santa-Hat Kenchiko Illustration */}
-          <div className="relative flex items-center justify-center">
+          {/* Registered Kenchiko Illustration wearing Hand-Drawn Santa Hat */}
+          <div className="relative pt-10 pb-3 px-4 rounded-2xl bg-gradient-to-b from-[#FEF2F2]/70 via-[#FFFDF9] to-[#F0FDF4]/70 border-2 border-[#E7DCCB] flex items-center justify-center overflow-visible">
+            {/* Subtle decorative snowflakes */}
+            <Snowflake className="w-4 h-4 text-[#DC2626]/25 absolute top-3 left-4 pointer-events-none" />
+            <Snowflake className="w-5 h-5 text-[#15803D]/25 absolute top-5 right-5 pointer-events-none" />
+            <Snowflake className="w-3.5 h-3.5 text-[#D97706]/30 absolute bottom-4 left-7 pointer-events-none" />
+
             <motion.div
-              animate={{ y: [0, -5, 0] }}
+              animate={{ y: [0, -4, 0] }}
               transition={{ repeat: Infinity, duration: 3, ease: 'easeInOut' }}
-              className="relative w-48 h-48 sm:w-52 sm:h-52 rounded-3xl overflow-hidden border-3 border-[#E7DCCB] bg-[#FFFDF9] shadow-md"
+              className="relative inline-block overflow-visible"
             >
+              {/* Tightly wrapped registered Kenchiko image so top=0 aligns directly with the top of Kenchiko's head */}
               <img
-                src={santaKenchikoImg}
-                alt="サンタ帽をかぶってプレゼントを持つけんちこ"
+                src={activeKenchikoImg}
+                alt="サンタ帽をかぶったけんちこ"
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover select-none pointer-events-none"
+                onError={(e) => handleImageError(e, 'images/kihon-nyan-transparent.png')}
+                className="block h-44 sm:h-48 w-auto max-w-[220px] object-contain filter drop-shadow-[0_6px_12px_rgba(46,40,36,0.16)] select-none pointer-events-none"
               />
+
+              {/* Hand-drawn Santa Hat seated naturally on top of Kenchiko's head */}
+              <HandDrawnSantaHat className="w-24 sm:w-28 h-auto absolute -top-9 sm:-top-10 left-1/2 -translate-x-[46%] -rotate-6 drop-shadow-[0_3px_4px_rgba(46,40,36,0.22)] pointer-events-none select-none z-10" />
+
+              {/* Small festive present icon next to Kenchiko */}
+              <div
+                className="absolute -bottom-1 -right-4 w-11 h-11 rounded-2xl bg-[#FFFDF9] border-2 border-[#D97706] shadow-md flex items-center justify-center text-2xl rotate-6 pointer-events-none select-none z-10"
+                aria-hidden="true"
+              >
+                🎁
+              </div>
             </motion.div>
           </div>
 

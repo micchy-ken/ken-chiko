@@ -3181,6 +3181,11 @@ export default function App() {
         <ChristmasBonusModal
           isOpen={showChristmasBonusModal}
           pointsAmount={CHRISTMAS_2026_POINTS}
+          kenchikoImageUrl={
+            saveData.kenchiko?.customImageUrl ||
+            loadLocalKenchikoImage() ||
+            undefined
+          }
           onClaim={handleClaimChristmasBonus}
           onClose={() => {
             setShowChristmasBonusModal(false);
