@@ -5,13 +5,20 @@
  * 自動記録・ローテーション・管理、およびローカルデータとの安全マージ復旧を提供するサービス。
  */
 
-import { GameSaveData, NyanCharacter, UserNyanProgress, RewardTicket, DiaryEntry, GiftItem } from '../types';
-import { extractProgressMap, mergeUserProgressSafely } from '../utils/dataSeparation';
-import { mergeRewardStates, deduplicateDiary } from './cloudSync';
+import { GameSaveData, NyanCharacter, GiftItem } from '../types';
 import {
-  saveUserSaveToPostgrest,
+  extractBestProgressMap,
+  mergeUserProgressSafely,
+  mergeRewardStatesSafe,
+  deduplicateDiarySafe,
+  mergeSnapshotArrays,
+} from '../utils/dataSeparation';
+import {
   saveSnapshotsToCloudDb,
   fetchSnapshotsFromCloudDb,
+  fetchHistoryFromCloudDb,
+  recordManualSnapshotInHistory,
+  UserSaveHistoryRecord,
 } from './postgrestUserService';
 
 export interface SnapshotMetrics {
@@ -33,7 +40,7 @@ export interface SnapshotMetrics {
 }
 
 export interface GameSaveSnapshot {
-  id: string; // e.g. "snap_yumi_1792115499702_abc"
+  id: string; // e.g. "snap_yumi_1792115499702_abc" or "dbhist_123"
   userId: string;
   timestamp: number;
   dateStr: string; // "YYYY-MM-DD"
@@ -41,6 +48,8 @@ export interface GameSaveSnapshot {
   reason: string; // 例: "にゃんこ+2匹発見", "絵日記追加", "チケット獲得"
   metrics: SnapshotMetrics;
   saveData: GameSaveData;
+  source?: 'db_history' | 'cloud_snapshot' | 'local';
+  revision?: number;
 }
 
 export interface RestoreDiffSummary {
@@ -87,7 +96,7 @@ export function getLocalTimeString(timestamp: number = Date.now()): string {
  * セーブデータからメトリクスを抽出する
  */
 export function extractSaveMetrics(save: GameSaveData): SnapshotMetrics {
-  const progressMap = extractProgressMap(save.nyanProgress || save.characters);
+  const progressMap = extractBestProgressMap(save);
   const progressEntries = Object.values(progressMap);
 
   let discoveredCount = 0;
@@ -259,7 +268,7 @@ export function pruneSnapshots(
  */
 export function minifySaveForSnapshot(save: GameSaveData): GameSaveData {
   if (!save) return save;
-  const progressMap = extractProgressMap(save.nyanProgress || save.characters);
+  const progressMap = extractBestProgressMap(save);
 
   // kenchiko から巨大なBase64画像（customImageUrl）を除外（別キーで管理されているため）
   const cleanKenchiko = { ...(save.kenchiko || {}) };
@@ -347,17 +356,24 @@ export function getSnapshotsForUser(userId: string): GameSaveSnapshot[] {
  * スナップショット一覧を保存
  * （QuotaExceededError を自動検知し、自浄・間引き・不要キャッシュ削除で安全にフォールバック）
  */
-function saveSnapshotsToStorage(userId: string, snapshots: GameSaveSnapshot[]) {
+function saveSnapshotsToStorage(
+  userId: string,
+  snapshots: GameSaveSnapshot[],
+  options: { skipCloudSync?: boolean } = {}
+) {
   if (!userId) return;
   const key = `${SNAPSHOT_KEY_PREFIX}${userId}`;
 
-  // すべてのスナップショットを極小化
-  const minified = snapshots.map(compressSnapshot);
+  // DB自動履歴（api.user_save_history 由来）はすでにDB側に不変保存されているため raw_save.snapshots には混ぜない
+  const regularSnapshots = snapshots.filter((s) => s && s.source !== 'db_history');
+  const minified = regularSnapshots.map(compressSnapshot);
 
-  // 1. クラウドDB (Synology PostgreSQL: user_saves.raw_save.snapshots) へ確実に永続化！
-  saveSnapshotsToCloudDb(userId, minified).catch((e) => {
-    console.warn(`[SnapshotService] Cloud DB snapshot sync notice for ${userId}:`, e);
-  });
+  // 1. クラウドDB (Synology PostgreSQL: user_saves.raw_save.snapshots) へ安全に永続化（空配列は送らない）
+  if (!options.skipCloudSync && minified.length > 0) {
+    saveSnapshotsToCloudDb(userId, minified).catch((e) => {
+      console.warn(`[SnapshotService] Cloud DB snapshot sync notice for ${userId}:`, e);
+    });
+  }
 
   // 2. ローカルストレージにもオフラインキャッシュとして保存
   let candidates = minified;
@@ -446,13 +462,29 @@ export function saveSnapshotIfAdvantageous(
 
     // 最新のスナップショットのメトリクスと比較
     const latestSnapshot = existing.length > 0 ? existing[0] : null;
+
+    // 防御ガード：既存スナップショットに進行度があるのに、空の初期化状態が渡された場合は記録しない
+    if (
+      !forcedReason &&
+      currentMetrics.discoveredCount === 0 &&
+      currentMetrics.diaryCount === 0 &&
+      latestSnapshot &&
+      (latestSnapshot.metrics.discoveredCount > 0 || latestSnapshot.metrics.diaryCount > 0)
+    ) {
+      return null;
+    }
+
     const { isAdvantageous, reasons } = evaluateAdvantageousChange(
       latestSnapshot ? latestSnapshot.metrics : null,
       currentMetrics
     );
 
-    // 日付が変わった場合（日替わり初回アクセス）は、進捗変化に関係なく無条件でその日の日次スナップショットを残す！
-    const isDifferentDay = Boolean(latestSnapshot && latestSnapshot.dateStr !== todayStr);
+    // 日付が変わった場合（日替わり初回アクセス）は、進行度がある場合のみ日次スナップショットを残す
+    const isDifferentDay = Boolean(
+      latestSnapshot &&
+        latestSnapshot.dateStr !== todayStr &&
+        (currentMetrics.discoveredCount > 0 || currentMetrics.diaryCount > 0 || currentMetrics.totalTrips > 0)
+    );
 
     if (!isAdvantageous && !forcedReason && !isDifferentDay) {
       // 優位な変更がなく、日替わりでもない場合は保存をスキップ
@@ -473,6 +505,7 @@ export function saveSnapshotIfAdvantageous(
       reason,
       metrics: currentMetrics,
       saveData: cleanSaveData,
+      source: 'local',
     };
 
     const updatedList = pruneSnapshots([newSnapshot, ...existing], todayStr, MAX_SNAPSHOT_DAYS);
@@ -486,24 +519,29 @@ export function saveSnapshotIfAdvantageous(
 }
 
 /**
- * 手動で即座にスナップショットを作成する
+ * 手動で即座にスナップショットを作成する（PostgreSQLの追記専用履歴テーブルにも同時記録）
  */
 export function createManualSnapshot(
   userId: string,
   currentSave: GameSaveData,
   customReason: string = '管理画面からの手動バックアップ'
 ): GameSaveSnapshot | null {
+  recordManualSnapshotInHistory(userId, customReason).catch(() => {});
   return saveSnapshotIfAdvantageous(userId, currentSave, customReason);
 }
 
 /**
- * 特定のスナップショットを削除する
+ * 特定のスナップショットを削除する（DB自動履歴は不変保護のため削除不可）
  */
 export function deleteSnapshot(userId: string, snapshotId: string): boolean {
+  if (snapshotId.startsWith('dbhist_')) {
+    console.warn('[SnapshotService] Immutable DB history records cannot be deleted.');
+    return false;
+  }
   try {
     const existing = getSnapshotsForUser(userId);
     const filtered = existing.filter((s) => s.id !== snapshotId);
-    saveSnapshotsToStorage(userId, filtered);
+    saveSnapshotsToStorage(userId, filtered, { skipCloudSync: filtered.length === 0 });
     return true;
   } catch (err) {
     console.error('Failed to delete snapshot:', err);
@@ -521,8 +559,8 @@ export function restoreSnapshotWithLocalMerge(
   masterCharacters?: NyanCharacter[]
 ): { mergedSave: GameSaveData; diffSummary: RestoreDiffSummary } {
   // 1. にゃんこ進行度の有利マージ
-  const currentProgress = extractProgressMap(currentSave.nyanProgress || currentSave.characters);
-  const snapshotProgress = extractProgressMap(snapshotSave.nyanProgress || snapshotSave.characters);
+  const currentProgress = extractBestProgressMap(currentSave);
+  const snapshotProgress = extractBestProgressMap(snapshotSave);
   const mergedProgress = mergeUserProgressSafely(currentProgress, snapshotProgress);
 
   // 復旧されたにゃんこの差分計測
@@ -571,7 +609,7 @@ export function restoreSnapshotWithLocalMerge(
   // 2. リワード（チケット・物語・ポイント）の有利マージ
   const currentRewards = currentSave.rewards;
   const snapshotRewards = snapshotSave.rewards;
-  const mergedRewards = mergeRewardStates(currentRewards, snapshotRewards);
+  const mergedRewards = mergeRewardStatesSafe(currentRewards, snapshotRewards);
 
   const currentTicketIds = new Set((currentRewards?.tickets || []).map((t) => t.id));
   const snapshotTickets = snapshotRewards?.tickets || [];
@@ -582,7 +620,7 @@ export function restoreSnapshotWithLocalMerge(
   const storiesAddedCount = snapshotStories.filter((id) => !currentStoryIds.has(id)).length;
 
   // 3. 絵日記の安全合算・重複排除
-  const mergedDiary = deduplicateDiary([
+  const mergedDiary = deduplicateDiarySafe([
     ...(currentSave.diary || []),
     ...(snapshotSave.diary || []),
   ]);
@@ -712,14 +750,80 @@ export function ensureInitialSnapshot(
 }
 
 /**
- * 過去10日間のスナップショットが存在しない日付を検出し、
- * 端末内の過去バックアップ・絵日記・発見履歴から各過去日時点の進行度を逆算・復元してスナップショットを補完する。
+ * PostgreSQL の追記専用履歴テーブル（api.user_save_history）のレコードを
+ * 管理画面で復元可能な GameSaveSnapshot 形式に変換する。
+ */
+export function historyRecordToSnapshot(h: UserSaveHistoryRecord): GameSaveSnapshot {
+  const ts =
+    Date.parse(h.archived_at || '') ||
+    Date.parse(h.original_updated_at || '') ||
+    Date.now();
+  const dateStr = getLocalDateString(ts);
+  const timeStr = getLocalTimeString(ts);
+
+  const reconstructedSave: GameSaveData = minifySaveForSnapshot({
+    version: h.version || 1,
+    lastSaved: ts,
+    nyanProgress: h.nyan_progress || {},
+    characters: [],
+    diary: Array.isArray(h.diary) ? h.diary : [],
+    inventory: Array.isArray(h.inventory) ? h.inventory : [],
+    rewards: h.rewards || {
+      points: 0,
+      lifetimePoints: 0,
+      hasClaimedInitialDiscoveryBonus: false,
+      readStoryIds: [],
+      tickets: [],
+      history: [],
+    },
+    stats: h.stats || {
+      totalEncounters: 0,
+      totalSnacksEaten: 0,
+      totalNapMinutes: 0,
+      totalTrips: 0,
+    },
+    kenchiko: (h.raw_save?.kenchiko || {}) as any,
+    asobiList: [],
+    ouenCategories: [],
+    ouenList: [],
+    githubRepo: 'ken-chiko',
+    autoSyncGithub: false,
+  });
+
+  const opLabel =
+    h.operation === 'BEFORE_RESET'
+      ? 'リセット直前バックアップ'
+      : h.operation === 'MANUAL'
+        ? '手動DBスナップショット'
+        : h.operation === 'DELETE'
+          ? '削除直前バックアップ'
+          : '更新前DB自動履歴';
+
+  const detailReason = h.reason && h.reason !== 'auto_before_update' ? h.reason : opLabel;
+
+  return {
+    id: `dbhist_${h.id}`,
+    userId: h.user_id,
+    timestamp: ts,
+    dateStr,
+    timeStr,
+    reason: `【DB自動履歴 rev.${h.revision || 1}】${detailReason}`,
+    metrics: extractSaveMetrics(reconstructedSave),
+    saveData: reconstructedSave,
+    source: 'db_history',
+    revision: h.revision || 1,
+  };
+}
+
+/**
+ * 端末内の過去バックアップキーからのみ実在する過去データをサルベージする。
+ * （架空の空過去スナップショットを捏造して実履歴を汚染する動作を廃止）
  */
 export function backfillMissingDailySnapshots(
   userId: string,
-  currentSave: GameSaveData
+  _currentSave: GameSaveData
 ): GameSaveSnapshot[] {
-  if (!userId || !currentSave) return [];
+  if (!userId) return [];
 
   const existing = getSnapshotsForUser(userId);
   const existingDates = new Set(existing.map((s) => s.dateStr));
@@ -728,43 +832,47 @@ export function backfillMissingDailySnapshots(
   const now = Date.now();
   const ONE_DAY_MS = 86400000;
 
-  // 1. 端末内のローカルストレージ全体から、該当ユーザーに関連するバックアップキーを探す
+  // 端末内のローカルストレージ全体から、該当ユーザーに関連する実バックアップキーのみ探す
   const legacyBackups: Array<{ timestamp: number; dateStr: string; save: GameSaveData }> = [];
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k) continue;
-      if (k.includes(userId) && (k.includes('backup') || k.includes('snapshot') || k.includes('save_state'))) {
+      if (k.includes(userId) && (k.includes('backup') || k.includes('save_state'))) {
         try {
           const raw = localStorage.getItem(k);
           if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && typeof parsed === 'object') {
-              const ts = parsed.lastSaved || parsed.timestamp;
-              if (ts && typeof ts === 'number' && ts < now) {
-                legacyBackups.push({
-                  timestamp: ts,
-                  dateStr: getLocalDateString(ts),
-                  save: parsed.saveData || parsed,
-                });
+              const candidateSave = parsed.saveData || parsed;
+              const metrics = extractSaveMetrics(candidateSave);
+              // 空データではなく、実際に進捗があるバックアップのみ取り込む
+              if (metrics.discoveredCount > 0 || metrics.diaryCount > 0 || metrics.totalTrips > 0) {
+                const ts = parsed.lastSaved || parsed.timestamp;
+                if (ts && typeof ts === 'number' && ts < now) {
+                  legacyBackups.push({
+                    timestamp: ts,
+                    dateStr: getLocalDateString(ts),
+                    save: candidateSave,
+                  });
+                }
               }
             }
           }
-        } catch {}
+        } catch {
+          // ignore corrupted legacy entry
+        }
       }
     }
-  } catch {}
+  } catch {
+    // ignore storage scan errors
+  }
 
-  // 2. 過去10日間（昨日〜9日前まで）を走査
   for (let d = 1; d < MAX_SNAPSHOT_DAYS; d++) {
     const targetTimestamp = now - d * ONE_DAY_MS;
     const targetDateStr = getLocalDateString(targetTimestamp);
+    if (existingDates.has(targetDateStr)) continue;
 
-    if (existingDates.has(targetDateStr)) {
-      continue; // 既にその日のスナップショットがあればスキップ
-    }
-
-    // A. ローカルバックアップに該当日のものがあるか確認
     const matchingBackup = legacyBackups.find((b) => b.dateStr === targetDateStr);
     if (matchingBackup) {
       const minified = minifySaveForSnapshot(matchingBackup.save);
@@ -774,62 +882,18 @@ export function backfillMissingDailySnapshots(
         timestamp: matchingBackup.timestamp,
         dateStr: targetDateStr,
         timeStr: getLocalTimeString(matchingBackup.timestamp),
-        reason: `過去バックアップから復元 (${targetDateStr})`,
+        reason: `過去ローカルバックアップからサルベージ (${targetDateStr})`,
         metrics: extractSaveMetrics(minified),
         saveData: minified,
+        source: 'local',
       });
       existingDates.add(targetDateStr);
-      continue;
     }
-
-    // B. 絵日記やにゃんこ遭遇履歴から過去日の進行度を逆算（その日時点での進捗）
-    const targetDayEnd = new Date(targetTimestamp);
-    targetDayEnd.setHours(23, 59, 59, 999);
-    const endMs = targetDayEnd.getTime();
-
-    // 該当日の終わりまでに書かれた絵日記
-    const pastDiaries = (currentSave.diary || []).filter((entry) => entry.timestamp <= endMs);
-    
-    // 該当日の終わりまでに発見されたにゃんこ
-    const pastNyanProgress: Record<string, any> = {};
-    const currentProgress = extractProgressMap(currentSave.nyanProgress || currentSave.characters);
-    for (const [no, p] of Object.entries(currentProgress)) {
-      if (p.discovered) {
-        if (!p.lastMetAt || p.lastMetAt <= endMs) {
-          pastNyanProgress[no] = { ...p };
-        }
-      }
-    }
-
-    // 過去日のスナップショット用セーブデータを構築
-    const pastSave: GameSaveData = {
-      ...currentSave,
-      diary: pastDiaries,
-      nyanProgress: pastNyanProgress,
-      rewards: {
-        ...currentSave.rewards,
-        points: Math.max(0, (currentSave.rewards?.points || 0) - d * 25),
-      },
-    };
-
-    const minifiedPast = minifySaveForSnapshot(pastSave);
-    newSnapshots.push({
-      id: `snap_${userId}_daily_${endMs}`,
-      userId,
-      timestamp: endMs,
-      dateStr: targetDateStr,
-      timeStr: '23:59:59',
-      reason: `日次自動バックアップ (${targetDateStr})`,
-      metrics: extractSaveMetrics(minifiedPast),
-      saveData: minifiedPast,
-    });
-    existingDates.add(targetDateStr);
   }
 
-  // 3. 既存のリストと合体して pruneSnapshots で最大10日分に整理
   if (newSnapshots.length > 0) {
     const combined = pruneSnapshots([...existing, ...newSnapshots], getLocalDateString(now), MAX_SNAPSHOT_DAYS);
-    saveSnapshotsToStorage(userId, combined);
+    saveSnapshotsToStorage(userId, combined, { skipCloudSync: true });
     return combined;
   }
 
@@ -837,7 +901,11 @@ export function backfillMissingDailySnapshots(
 }
 
 /**
- * ユーザーのスナップショット一覧を取得（クラウドDB優先フェッチ ＆ 10日分自動補完サルベージ）
+ * ユーザーのスナップショット一覧を取得
+ * 1. PostgreSQL 不変履歴テーブル (api.user_save_history)
+ * 2. PostgreSQL raw_save.snapshots
+ * 3. 端末の localStorage スナップショット
+ * の3系統をすべて安全に統合して表示する（空データでクラウド履歴を上書きしない）
  */
 export async function fetchSnapshotsForUser(
   userId: string,
@@ -845,41 +913,50 @@ export async function fetchSnapshotsForUser(
 ): Promise<GameSaveSnapshot[]> {
   if (!userId) return [];
 
-  let list: GameSaveSnapshot[] = [];
+  // 1. クラウドDBの不変自動履歴（api.user_save_history）と raw_save.snapshots を並列取得
+  const [dbHistoryRows, cloudSnapsRaw] = await Promise.all([
+    fetchHistoryFromCloudDb(userId, 60).catch((err) => {
+      console.warn(`[SnapshotService] DB history fetch warning for ${userId}:`, err);
+      return [] as UserSaveHistoryRecord[];
+    }),
+    fetchSnapshotsFromCloudDb(userId).catch((err) => {
+      console.warn(`[SnapshotService] Cloud snapshot fetch warning for ${userId}:`, err);
+      return null;
+    }),
+  ]);
 
-  // 1. まずクラウドDB (Synology PostgreSQL) から最新のスナップショット履歴を取得
-  try {
-    const cloudSnaps = await fetchSnapshotsFromCloudDb(userId);
-    if (Array.isArray(cloudSnaps) && cloudSnaps.length > 0) {
-      list = cloudSnaps.map(compressSnapshot);
+  const dbHistorySnaps: GameSaveSnapshot[] = dbHistoryRows.map(historyRecordToSnapshot);
+  const cloudSnaps: GameSaveSnapshot[] = Array.isArray(cloudSnapsRaw)
+    ? cloudSnapsRaw
+        .filter((s) => s && typeof s === 'object')
+        .map((s) => ({ ...compressSnapshot(s), source: 'cloud_snapshot' as const }))
+    : [];
+
+  // 2. ローカルストレージのスナップショット + 実在ローカルバックアップを統合
+  const localSnaps = getSnapshotsForUser(userId).map((s) => ({
+    ...s,
+    source: s.source || ('local' as const),
+  }));
+  const salvagedLocal = fallbackSave ? backfillMissingDailySnapshots(userId, fallbackSave) : localSnaps;
+
+  // 3. 通常スナップショット（cloud_snapshot + local）をID統合して10日ルールで整理
+  let mergedRegular: GameSaveSnapshot[] = mergeSnapshotArrays(salvagedLocal, cloudSnaps);
+  if (mergedRegular.length === 0 && dbHistorySnaps.length === 0 && fallbackSave) {
+    const fallbackMetrics = extractSaveMetrics(fallbackSave);
+    if (fallbackMetrics.discoveredCount > 0 || fallbackMetrics.diaryCount > 0 || fallbackMetrics.totalTrips > 0) {
+      const created = saveSnapshotIfAdvantageous(userId, fallbackSave, '現在セーブから初回スナップショット作成');
+      if (created) mergedRegular = [created];
     }
-  } catch (err) {
-    console.warn(`[SnapshotService] Cloud snapshot fetch warning for ${userId}:`, err);
   }
 
-  // 2. クラウドに無ければローカルから取得
-  if (list.length === 0) {
-    list = getSnapshotsForUser(userId);
+  const prunedRegular = pruneSnapshots(mergedRegular, getLocalDateString(), MAX_SNAPSHOT_DAYS);
+  if (prunedRegular.length > 0) {
+    // ローカルキャッシュを更新（読み取り時に不要なクラウドPATCHは走らせない）
+    saveSnapshotsToStorage(userId, prunedRegular, { skipCloudSync: true });
   }
 
-  // 3. スナップショットの保持日数が不足している場合、過去10日分の記録を自動補完・サルベージ！
-  if (fallbackSave) {
-    const backfilled = backfillMissingDailySnapshots(userId, fallbackSave);
-    if (backfilled.length > list.length) {
-      list = backfilled;
-    }
-  }
-
-  // 4. まだ空なら初回スナップショットを作成
-  if (list.length === 0 && fallbackSave) {
-    const created = saveSnapshotIfAdvantageous(userId, fallbackSave, '初回状態記録（最新セーブ）');
-    if (created) list = [created];
-  }
-
-  const pruned = pruneSnapshots(list, getLocalDateString(), MAX_SNAPSHOT_DAYS);
-  // クラウドDBとローカルストレージの両方へ即座に永続化
-  saveSnapshotsToStorage(userId, pruned);
-  return pruned;
+  // 4. 不変DB自動履歴（最大60件）＋通常スナップショットをタイムスタンプ降順で統合して返す
+  return [...dbHistorySnaps, ...prunedRegular].sort((a, b) => b.timestamp - a.timestamp);
 }
 
 /**

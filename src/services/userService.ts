@@ -8,10 +8,11 @@ import { INITIAL_ITEMS } from '../data/items';
 import { reconstructGameSaveData } from './cloudSync';
 import {
   fetchAllUsersFromPostgrest,
+  fetchUserSaveDetailed,
   saveUserSaveToPostgrest,
   deleteUserFromPostgrest,
 } from './postgrestUserService';
-import { cleanseMasterCharacters } from '../utils/dataSeparation';
+import { cleanseMasterCharacters, createCompactLocalSave } from '../utils/dataSeparation';
 
 export const DEFAULT_GLOBAL_DOC_ID = 'ken-chiko-global-master';
 export const USER_LOCAL_KEY_PREFIX = 'kenchiko_save_state_user_';
@@ -856,14 +857,20 @@ export async function resetUserAccount(
       lastSaved: Date.now(),
     };
 
-    // 1. Save to LocalStorage
+    // 1. Save compact data to LocalStorage
     if (typeof window !== 'undefined') {
-      localStorage.setItem(getLocalStorageKeyForUser(userId), JSON.stringify(freshData));
+      localStorage.setItem(
+        getLocalStorageKeyForUser(userId),
+        JSON.stringify(createCompactLocalSave(freshData))
+      );
       registerKnownUserId(userId);
     }
 
-    // 2. Sync to Synology PostgreSQL
-    await saveUserSaveToPostgrest(userId, freshData);
+    // 2. Sync to Synology PostgreSQL with explicit forceReset (archives BEFORE_RESET in DB history)
+    const saveRes = await saveUserSaveToPostgrest(userId, freshData, { forceReset: true });
+    if (!saveRes.success) {
+      return { success: false, error: saveRes.error || 'クラウド側の初期化に失敗しました' };
+    }
 
     return { success: true, freshData };
   } catch (err: any) {
@@ -874,6 +881,7 @@ export async function resetUserAccount(
 
 /**
  * Creates a brand new user account with clean initial state
+ * Strictly verifies that the user does NOT already exist in Synology PostgreSQL before creating.
  */
 export async function createNewUserAccount(
   newUserId: string,
@@ -889,6 +897,21 @@ export async function createNewUserAccount(
   }
 
   try {
+    // 既存ユーザーを誤って空データで上書きする事故を防止
+    const existingCheck = await fetchUserSaveDetailed(sanitized);
+    if (existingCheck.status === 'found') {
+      return {
+        success: false,
+        error: `ユーザー「${sanitized}」はすでにクラウドに存在するため、データ保護のため新規作成を中止しました。`,
+      };
+    }
+    if (existingCheck.status === 'auth_error' || existingCheck.status === 'network_error') {
+      return {
+        success: false,
+        error: `クラウド上の重複確認に失敗したため作成を中止しました: ${existingCheck.error}`,
+      };
+    }
+
     invalidateUsersCache();
     const freshData: GameSaveData = {
       ...DEFAULT_INITIAL_STATE,
@@ -910,14 +933,20 @@ export async function createNewUserAccount(
       lastSaved: Date.now(),
     };
 
-    // 1. Save to LocalStorage
+    // 1. Save compact data to LocalStorage
     if (typeof window !== 'undefined') {
-      localStorage.setItem(getLocalStorageKeyForUser(sanitized), JSON.stringify(freshData));
+      localStorage.setItem(
+        getLocalStorageKeyForUser(sanitized),
+        JSON.stringify(createCompactLocalSave(freshData))
+      );
       registerKnownUserId(sanitized);
     }
 
     // 2. Sync to Synology PostgreSQL
-    await saveUserSaveToPostgrest(sanitized, freshData);
+    const saveRes = await saveUserSaveToPostgrest(sanitized, freshData);
+    if (!saveRes.success) {
+      return { success: false, error: saveRes.error || 'クラウドへのユーザー作成に失敗しました' };
+    }
 
     return { success: true, userId: sanitized, freshData };
   } catch (err: any) {

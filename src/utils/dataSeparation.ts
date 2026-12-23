@@ -295,3 +295,266 @@ export function composeGameSaveData(
     autoSyncGithub: extra?.autoSyncGithub ?? true,
   };
 }
+
+/**
+ * nyanProgress と characters の両方から進行度を抽出し、有利マージした完全なマップを返す。
+ * 空の nyanProgress: {} が characters 配列を覆い隠してしまう事故を防止する。
+ */
+export function extractBestProgressMap(source: any): Record<number, UserNyanProgress> {
+  if (!source || typeof source !== 'object') return {};
+  const fromMap = extractProgressMap(source.nyanProgress || source.nyan_progress);
+  const fromChars = extractProgressMap(source.characters);
+  return mergeUserProgressSafely(fromMap, fromChars);
+}
+
+/**
+ * 進行度マップ・配列・セーブデータから発見済みにゃんこ数を集計する。
+ */
+export function countDiscoveredNyans(source: any): number {
+  const map =
+    source && typeof source === 'object' && ('characters' in source || 'nyanProgress' in source || 'nyan_progress' in source)
+      ? extractBestProgressMap(source)
+      : extractProgressMap(source);
+  let count = 0;
+  for (const val of Object.values(map)) {
+    if (val?.discovered) count++;
+  }
+  return count;
+}
+
+/**
+ * 絵日記エントリを ID ベースで重複排除し、新しい順に整列する。
+ */
+export function deduplicateDiarySafe(diary: any[]): any[] {
+  if (!Array.isArray(diary)) return [];
+  const seen = new Set<string>();
+  const unique: any[] = [];
+  for (const d of diary) {
+    if (!d || !d.id) continue;
+    if (!seen.has(d.id)) {
+      seen.add(d.id);
+      unique.push(d);
+    }
+  }
+  return unique.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+}
+
+/**
+ * リワード状態（ポイント・チケット・ガラポン履歴・読了ストーリー・特別ギフト）を有利マージする。
+ */
+export function mergeRewardStatesSafe(localRewards?: any, remoteRewards?: any): any {
+  const defaultRewards = {
+    points: 0,
+    lifetimePoints: 0,
+    hasClaimedInitialDiscoveryBonus: false,
+    initialBonusAmount: 0,
+    readStoryIds: [],
+    claimedSpecialGiftIds: [],
+    tickets: [],
+    history: [],
+    lastUpdated: 0,
+  };
+  if (!localRewards && !remoteRewards) return defaultRewards;
+  if (!remoteRewards) return { ...defaultRewards, ...localRewards };
+  if (!localRewards) return { ...defaultRewards, ...remoteRewards };
+
+  const mergedPoints = Math.max(localRewards.points || 0, remoteRewards.points || 0);
+  const mergedLifetime = Math.max(localRewards.lifetimePoints || 0, remoteRewards.lifetimePoints || 0);
+
+  const ticketMap = new Map<string, any>();
+  for (const t of [...(localRewards.tickets || []), ...(remoteRewards.tickets || [])]) {
+    if (!t || !t.id) continue;
+    if (!ticketMap.has(t.id)) {
+      ticketMap.set(t.id, { ...t });
+    } else {
+      const existing = ticketMap.get(t.id)!;
+      if (t.isUsed || existing.isUsed) {
+        ticketMap.set(t.id, { ...existing, isUsed: true, usedAt: t.usedAt || existing.usedAt });
+      }
+    }
+  }
+
+  const historyMap = new Map<string, any>();
+  for (const g of [...(localRewards.history || []), ...(remoteRewards.history || [])]) {
+    if (!g || !g.id) continue;
+    if (!historyMap.has(g.id)) {
+      historyMap.set(g.id, { ...g });
+    }
+  }
+
+  const readStoryIds = Array.from(
+    new Set([...(localRewards.readStoryIds || []), ...(remoteRewards.readStoryIds || [])])
+  );
+
+  const claimedSpecialGiftIds = Array.from(
+    new Set([...(localRewards.claimedSpecialGiftIds || []), ...(remoteRewards.claimedSpecialGiftIds || [])])
+  );
+
+  return {
+    points: mergedPoints,
+    lifetimePoints: mergedLifetime,
+    hasClaimedInitialDiscoveryBonus: Boolean(
+      localRewards.hasClaimedInitialDiscoveryBonus || remoteRewards.hasClaimedInitialDiscoveryBonus
+    ),
+    initialBonusAmount: Math.max(localRewards.initialBonusAmount || 0, remoteRewards.initialBonusAmount || 0),
+    lastPettedDate: remoteRewards.lastPettedDate || localRewards.lastPettedDate,
+    readStoryIds,
+    claimedSpecialGiftIds,
+    tickets: Array.from(ticketMap.values()).sort((a, b) => (b.obtainedAt || 0) - (a.obtainedAt || 0)),
+    history: Array.from(historyMap.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+    lastUpdated: Math.max(localRewards.lastUpdated || 0, remoteRewards.lastUpdated || 0),
+  };
+}
+
+/**
+ * インベントリ配列をアイテムIDごとに数量の大きい方で有利マージする。
+ */
+export function mergeInventorySafe(localInv?: any[], remoteInv?: any[]): any[] {
+  const invMap = new Map<string, any>();
+  for (const item of [...(remoteInv || []), ...(localInv || [])]) {
+    if (!item || !item.id) continue;
+    if (!invMap.has(item.id)) {
+      invMap.set(item.id, { ...item });
+    } else {
+      const cur = invMap.get(item.id)!;
+      invMap.set(item.id, {
+        ...cur,
+        ...item,
+        count: Math.max(Number(cur.count) || 0, Number(item.count) || 0),
+      });
+    }
+  }
+  return Array.from(invMap.values());
+}
+
+/**
+ * ローカルとクラウドのスナップショット配列を ID ベースで安全統合する。
+ * 片方が空でも、もう片方のスナップショットを決して消去しない。
+ */
+export function mergeSnapshotArrays(localSnaps?: any[], remoteSnaps?: any[]): any[] {
+  const map = new Map<string, any>();
+  for (const snap of [...(remoteSnaps || []), ...(localSnaps || [])]) {
+    if (!snap || typeof snap !== 'object') continue;
+    const key = snap.id || `${snap.dateStr || ''}_${snap.timestamp || 0}`;
+    if (!map.has(key)) {
+      map.set(key, snap);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+}
+
+/**
+ * クライアント上の GameSaveData とサーバー上の user_saves レコードを
+ * 1ビットも失わない「有利マージ」で統合する。
+ */
+export function mergeGameSaveWithServerRecord(
+  localSave: GameSaveData,
+  serverRecord: {
+    version?: number;
+    stats?: any;
+    inventory?: any;
+    rewards?: any;
+    nyan_progress?: Record<string, any>;
+    diary?: any[];
+    raw_save?: any;
+  }
+): GameSaveData {
+  const localProg = extractBestProgressMap(localSave);
+  const remoteProg = extractProgressMap(serverRecord.nyan_progress || serverRecord.raw_save?.nyanProgress);
+  const mergedProg = mergeUserProgressSafely(remoteProg, localProg);
+
+  const mergedCharacters: NyanCharacter[] = Array.isArray(localSave.characters) && localSave.characters.length > 0
+    ? localSave.characters.map((ch) => {
+        const prog = mergedProg[ch.no];
+        if (!prog) return ch;
+        return {
+          ...ch,
+          discovered: Boolean(ch.discovered || prog.discovered),
+          discoveryDate: ch.discoveryDate || prog.discoveryDate,
+          friendshipLevel: Math.max(ch.friendshipLevel || 1, prog.friendshipLevel || 1),
+          playCount: Math.max(ch.playCount || 0, prog.playCount || 0),
+          lastMetAt: Math.max(ch.lastMetAt || 0, prog.lastMetAt || 0),
+        };
+      })
+    : [];
+
+  const mergedRewards = mergeRewardStatesSafe(localSave.rewards, serverRecord.rewards);
+  const mergedDiary = deduplicateDiarySafe([
+    ...(localSave.diary || []),
+    ...(Array.isArray(serverRecord.diary) ? serverRecord.diary : []),
+  ]);
+  const mergedInventory = mergeInventorySafe(
+    localSave.inventory,
+    Array.isArray(serverRecord.inventory) ? serverRecord.inventory : []
+  );
+
+  const serverStats = serverRecord.stats || {};
+  const localStats = localSave.stats || ({} as any);
+  const mergedStats = {
+    totalTrips: Math.max(Number(localStats.totalTrips) || 0, Number(serverStats.totalTrips) || 0),
+    totalEncounters: Math.max(Number(localStats.totalEncounters) || 0, Number(serverStats.totalEncounters) || 0),
+    totalNapMinutes: Math.max(Number(localStats.totalNapMinutes) || 0, Number(serverStats.totalNapMinutes) || 0),
+    totalSnacksEaten: Math.max(Number(localStats.totalSnacksEaten) || 0, Number(serverStats.totalSnacksEaten) || 0),
+    ...(localStats.totalPetCount !== undefined || serverStats.totalPetCount !== undefined
+      ? { totalPetCount: Math.max(Number(localStats.totalPetCount) || 0, Number(serverStats.totalPetCount) || 0) }
+      : {}),
+  };
+
+  const serverKenchiko = serverRecord.raw_save?.kenchiko || {};
+  const localKenchiko = localSave.kenchiko || ({} as any);
+  const localLastSaved = Number(localSave.lastSaved) || 0;
+  const serverLastSaved = Number(serverRecord.raw_save?.lastSaved) || 0;
+  const preferServerKenchiko = serverLastSaved > localLastSaved + 5000 && Boolean(serverKenchiko.currentLocation);
+
+  const mergedKenchiko = {
+    ...(preferServerKenchiko ? localKenchiko : serverKenchiko),
+    ...(preferServerKenchiko ? serverKenchiko : localKenchiko),
+    customImageUrl: localKenchiko.customImageUrl || serverKenchiko.customImageUrl,
+    totalPlayTimeSec: Math.max(
+      Number(localKenchiko.totalPlayTimeSec) || 0,
+      Number(serverKenchiko.totalPlayTimeSec) || 0
+    ),
+  };
+
+  return {
+    ...localSave,
+    version: Math.max(Number(localSave.version) || 1, Number(serverRecord.version) || 1),
+    characters: mergedCharacters,
+    nyanProgress: mergedProg,
+    rewards: mergedRewards,
+    diary: mergedDiary,
+    inventory: mergedInventory,
+    stats: mergedStats,
+    kenchiko: mergedKenchiko,
+    lastSaved: Math.max(Date.now(), localLastSaved, serverLastSaved),
+  };
+}
+
+/**
+ * LocalStorage 保存用にマスターデータと巨大Base64画像を除外した軽量セーブ形式を生成する。
+ * 400KB+ の肥大化による QuotaExceededError（サイレント保存失敗）を根本解消する。
+ */
+export function createCompactLocalSave(saveData: GameSaveData): Record<string, any> {
+  const progressMap = extractBestProgressMap(saveData);
+  const cleanKenchiko: Record<string, any> = { ...(saveData.kenchiko || {}) };
+  if (typeof cleanKenchiko.customImageUrl === 'string' && cleanKenchiko.customImageUrl.length > 256) {
+    delete cleanKenchiko.customImageUrl;
+  }
+
+  return {
+    version: saveData.version || 1,
+    lastSaved: saveData.lastSaved || Date.now(),
+    nyanProgress: progressMap,
+    kenchiko: cleanKenchiko,
+    inventory: Array.isArray(saveData.inventory) ? saveData.inventory : [],
+    diary: deduplicateDiarySafe(saveData.diary || []),
+    rewards: saveData.rewards || undefined,
+    stats: saveData.stats || {
+      totalEncounters: 0,
+      totalSnacksEaten: 0,
+      totalNapMinutes: 0,
+      totalTrips: 0,
+    },
+  };
+}
+

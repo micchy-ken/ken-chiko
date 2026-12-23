@@ -32,6 +32,10 @@ import {
   syncSaveDataToCloud,
   saveOnUserAction,
   saveOnAppExit,
+  saveResetStateToCloud,
+  pullAndMergeCloudState,
+  subscribeMergedCloudSave,
+  clearUserCloudHydrated,
   fetchInitialFirebaseState,
   MasterFetchStatus,
   saveLocalBackup,
@@ -534,6 +538,8 @@ export default function App() {
 
   // Reference for avoiding echo saves from remote snapshot updates
   const isRemoteUpdateRef = useRef<boolean>(false);
+  const lastVisibilityPullRef = useRef<number>(0);
+  const lastExitSaveRef = useRef<number>(0);
 
   // 1. Initial Load from Firestore (Smooth startup: local backup first, then graceful delayed remote fetch)
   useEffect(() => {
@@ -545,6 +551,13 @@ export default function App() {
 
     const unsubStatus = subscribeFirebaseConnectionStatus((status) => {
       setConnectionStatus(status);
+    });
+
+    // 競合解決・Write Gate 復帰でサーバー最新と有利マージされた場合、UIステートへ即時反映する
+    const unsubMerged = subscribeMergedCloudSave((merged) => {
+      isRemoteUpdateRef.current = true;
+      saveDataRef.current = merged;
+      setSaveData(merged);
     });
 
     let isMounted = true;
@@ -672,6 +685,7 @@ export default function App() {
       isMounted = false;
       clearTimeout(fallbackTimer);
       unsubStatus();
+      unsubMerged();
     };
   }, [needsAuthToken]);
 
@@ -706,7 +720,7 @@ export default function App() {
 
   // 3-Minute Automatic Cloud Sync interval (when app is open and running)
   useEffect(() => {
-    if (!isInitialSyncCompleted || isStandaloneAdmin || showSyncModal) return;
+    if (isDefaultUser || !isInitialSyncCompleted || isStandaloneAdmin || showSyncModal) return;
 
     const autoSyncInterval = setInterval(() => {
       if (saveDataRef.current) {
@@ -715,19 +729,34 @@ export default function App() {
     }, 180000); // exactly every 3 minutes
 
     return () => clearInterval(autoSyncInterval);
-  }, [isInitialSyncCompleted, isStandaloneAdmin, showSyncModal]);
+  }, [isDefaultUser, isInitialSyncCompleted, isStandaloneAdmin, showSyncModal]);
 
-  // Hook up exit save (beforeunload)
+  // Hook up exit save (beforeunload + pagehide + visibilitychange hidden for mobile Safari/Chrome reliability)
   useEffect(() => {
-    const handleUnload = () => {
+    const triggerExitSave = () => {
       // NEVER save on unload if default user, or if admin modal is open
       if (isDefaultUser || isStandaloneAdmin || showSyncModal) return;
-      if (saveDataRef.current) {
-        saveOnAppExit(saveDataRef.current);
+      if (!saveDataRef.current) return;
+      const now = Date.now();
+      if (now - lastExitSaveRef.current < 2000) return;
+      lastExitSaveRef.current = now;
+      saveOnAppExit(saveDataRef.current);
+    };
+
+    const handleVisibilityHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        triggerExitSave();
       }
     };
-    window.addEventListener('beforeunload', handleUnload);
-    return () => window.removeEventListener('beforeunload', handleUnload);
+
+    window.addEventListener('beforeunload', triggerExitSave);
+    window.addEventListener('pagehide', triggerExitSave);
+    document.addEventListener('visibilitychange', handleVisibilityHidden);
+    return () => {
+      window.removeEventListener('beforeunload', triggerExitSave);
+      window.removeEventListener('pagehide', triggerExitSave);
+      document.removeEventListener('visibilitychange', handleVisibilityHidden);
+    };
   }, [isDefaultUser, isStandaloneAdmin, showSyncModal]);
 
   // Check and trigger Initial Discovery Bonus when sync is complete
@@ -1486,9 +1515,25 @@ export default function App() {
     }, TICK_INTERVAL_MS);
 
     // Reconcile remaining time when returning to the tab / window focus
-    const handleVisibilityOrFocus = () => {
+    // First pull & advantageously merge latest cloud state (throttled to 20s) so a stale tab never rewinds progress
+    const handleVisibilityOrFocus = async () => {
       if (isDefaultUser || !isInitialSyncCompletedRef.current || isStandaloneAdmin || showSyncModal || showTutorialModalRef.current) return;
       if (document.visibilityState === 'visible') {
+        const nowBeforePull = Date.now();
+        if (nowBeforePull - lastVisibilityPullRef.current >= 20000 && saveDataRef.current) {
+          lastVisibilityPullRef.current = nowBeforePull;
+          try {
+            const pullRes = await pullAndMergeCloudState(saveDataRef.current);
+            if (pullRes && pullRes.updated) {
+              isRemoteUpdateRef.current = true;
+              saveDataRef.current = pullRes.merged;
+              setSaveData(pullRes.merged);
+            }
+          } catch (err) {
+            console.warn('[SynologySync] Tab-return cloud pull notice:', err);
+          }
+        }
+
         const curK = saveDataRef.current.kenchiko;
         const startedAt = curK.activityStartedAt || Date.now();
         const durationSec = curK.currentActivity === 'transit'
@@ -2027,17 +2072,22 @@ export default function App() {
     setTutorialInitialStep(0);
     setIsNewFeatureTutorialOnly(false);
     setShowTutorialModal(true);
-    saveOnUserAction(freshState).catch(() => {});
+    // 明示的リセット（DB側でリセット直前状態を BEFORE_RESET 履歴に自動退避した上で初期化）
+    saveResetStateToCloud(freshState).catch(() => {});
     confetti({ particleCount: 30, spread: 60, origin: { y: 0.6 } });
   };
 
   // User Actions: Switch Active User Profile
   const handleSwitchUser = (newUid: string | null) => {
+    if (newUid) {
+      clearUserCloudHydrated(newUid);
+    }
     setCurrentUserId(newUid);
     setIsLoadingFirebase(true);
     fetchInitialFirebaseState()
       .then((res) => {
-        if (res.success && res.data) {
+        if (res.data && (!res.isNewUser || !res.success)) {
+          // サーバー取得成功、または通信エラー時のローカルフォールバック（絶対に空データでクラウドを上書きしない！）
           isRemoteUpdateRef.current = true;
           setSaveData(res.data);
           const duration = res.data.kenchiko.currentActivity === 'transit'
@@ -2045,24 +2095,29 @@ export default function App() {
             : (res.data.kenchiko.activityDurationSec || 300);
           const elapsed = Math.floor((Date.now() - res.data.kenchiko.activityStartedAt) / 1000);
           setRemainingTimeSec(Math.max(0, duration - elapsed));
-          setIsFirebaseSynced(true);
-        } else {
-          // New user starting from zero
+          setIsFirebaseSynced(Boolean(res.success));
+        } else if (res.success && res.isNewUser) {
+          // サーバーにレコードが存在しないことが確定した真の新規ユーザーのみ初期作成
           const freshData: GameSaveData = {
-            ...DEFAULT_INITIAL_STATE,
+            ...(res.data || DEFAULT_INITIAL_STATE),
             lastSaved: Date.now(),
             kenchiko: {
-              ...DEFAULT_INITIAL_STATE.kenchiko,
+              ...(res.data?.kenchiko || DEFAULT_INITIAL_STATE.kenchiko),
               activityStartedAt: Date.now(),
             },
           };
           setSaveData(freshData);
           setRemainingTimeSec(300);
+          setIsFirebaseSynced(true);
           saveOnUserAction(freshData).catch(() => {});
+        } else {
+          // 取得エラー時はクラウドへの上書きを完全に阻止し、同期未完了として扱う
+          setIsFirebaseSynced(false);
         }
         setIsLoadingFirebase(false);
       })
       .catch(() => {
+        setIsFirebaseSynced(false);
         setIsLoadingFirebase(false);
       });
   };

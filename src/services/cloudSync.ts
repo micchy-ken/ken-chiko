@@ -27,8 +27,15 @@ import { loadLocalKenchikoImage, saveLocalKenchikoImage } from './imageCompressi
 import {
   cleanseMasterCharacters,
   extractProgressMap,
+  extractBestProgressMap,
   composeCharacters,
   mergeUserProgressSafely,
+  mergeGameSaveWithServerRecord,
+  createCompactLocalSave,
+  deduplicateDiarySafe,
+  mergeRewardStatesSafe,
+  mergeInventorySafe,
+  mergeSnapshotArrays,
 } from '../utils/dataSeparation';
 import {
   fetchFullMasterDataFromPostgrest,
@@ -47,11 +54,13 @@ import {
 } from './postgrestMasterService';
 import {
   fetchUserSaveFromPostgrest,
+  fetchUserSaveDetailed,
   saveUserSaveToPostgrest,
   deleteUserFromPostgrest,
   getPostgrestAuthError,
   clearPostgrestAuthError,
   reportPostgrestAuthError,
+  SaveUserSaveOptions,
 } from './postgrestUserService';
 import { getPostgrestBaseUrl, isPostgrestEnabled, getPostgrestHeaders } from './postgrestConfig';
 import { recordAuditLog } from './firestoreTrafficLogger';
@@ -329,7 +338,7 @@ export function reconstructGameSaveData(
   masterNyans: MasterNyanCharacter[] | NyanCharacter[]
 ): GameSaveData {
   const pureMaster = cleanseMasterCharacters(masterNyans || INITIAL_NYANS);
-  const progressMap = extractProgressMap(userDocOrData?.nyanProgress || userDocOrData?.characters);
+  const progressMap = extractBestProgressMap(userDocOrData);
   const mergedCharacters = composeCharacters(pureMaster, progressMap);
 
   const kenchikoState: KenchikoState = {
@@ -620,12 +629,54 @@ export function subscribeToRemoteChanges(_onRemoteUpdate: any): () => void {
   return () => {};
 }
 
+// Cloud Write Gate: Tracks users whose remote state has been safely verified (found or confirmed not_found).
+// Prevents unhydrated / failed-fetch sessions from ever overwriting cloud data with empty defaults.
+const hydratedCloudUsers = new Set<string>();
+const mergedCloudSaveListeners = new Set<(merged: GameSaveData) => void>();
+
+export function isUserCloudHydrated(userId?: string | null): boolean {
+  const uid = (userId || getActiveUserId() || '').trim().toLowerCase();
+  if (!uid || uid === 'default' || uid === 'global') return false;
+  return hydratedCloudUsers.has(uid);
+}
+
+export function markUserCloudHydrated(userId: string): void {
+  const uid = userId.trim().toLowerCase();
+  if (uid && uid !== 'default' && uid !== 'global') {
+    hydratedCloudUsers.add(uid);
+  }
+}
+
+export function clearUserCloudHydrated(userId?: string | null): void {
+  if (!userId) {
+    hydratedCloudUsers.clear();
+    return;
+  }
+  hydratedCloudUsers.delete(userId.trim().toLowerCase());
+}
+
+export function subscribeMergedCloudSave(listener: (merged: GameSaveData) => void): () => void {
+  mergedCloudSaveListeners.add(listener);
+  return () => {
+    mergedCloudSaveListeners.delete(listener);
+  };
+}
+
+function notifyMergedCloudSave(merged: GameSaveData): void {
+  mergedCloudSaveListeners.forEach((cb) => {
+    try { cb(merged); } catch {}
+  });
+}
+
 export function saveLocalBackup(data: GameSaveData, userId?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
     const key = getLocalStorageKeyForUser(userId || getActiveUserId());
-    localStorage.setItem(key, JSON.stringify(data));
-  } catch {}
+    const compact = createCompactLocalSave(data);
+    localStorage.setItem(key, JSON.stringify(compact));
+  } catch (err) {
+    console.warn('[SynologySync] LocalStorage backup save failed:', err);
+  }
 }
 
 export function loadLocalBackup(userId?: string | null): GameSaveData | null {
@@ -674,11 +725,16 @@ export async function fetchInitialCloudState(
     const masterData = await fetchFullMasterDataFromPostgrest();
     const pureMasterNyans = cleanseMasterCharacters(masterData?.characters || INITIAL_NYANS);
 
-    // 2. Fetch User Save Data from Synology PostgreSQL
+    // 2. Fetch User Save Data from Synology PostgreSQL with strict status distinction
     let userRaw: any = null;
-    if (activeUid) {
-      const pgUser = await fetchUserSaveFromPostgrest(activeUid);
-      if (pgUser) {
+    let userFetchError: string | null = null;
+    let confirmedNotFound = false;
+
+    if (activeUid && activeUid !== 'default' && activeUid !== 'global') {
+      const fetchResult = await fetchUserSaveDetailed(activeUid);
+      if (fetchResult.status === 'found') {
+        const pgUser = fetchResult.record;
+        markUserCloudHydrated(activeUid);
         userRaw = {
           ...(pgUser.raw_save || {}),
           version: pgUser.version,
@@ -688,32 +744,40 @@ export async function fetchInitialCloudState(
           nyanProgress: pgUser.nyan_progress,
           diary: pgUser.diary,
         };
+
+        // Sync cloud snapshots into local cache (merged, never overwriting local)
+        try {
+          if (typeof window !== 'undefined' && Array.isArray(pgUser.raw_save?.snapshots) && pgUser.raw_save.snapshots.length > 0) {
+            const snapKey = `kenchiko_snapshots_${activeUid.trim().toLowerCase()}`;
+            const rawLocal = localStorage.getItem(snapKey);
+            const localSnaps = rawLocal ? JSON.parse(rawLocal) : [];
+            const mergedSnaps = mergeSnapshotArrays(
+              Array.isArray(localSnaps) ? localSnaps : [],
+              pgUser.raw_save.snapshots
+            ).slice(0, 30);
+            localStorage.setItem(snapKey, JSON.stringify(mergedSnaps));
+          }
+        } catch {}
+      } else if (fetchResult.status === 'not_found') {
+        confirmedNotFound = true;
+        markUserCloudHydrated(activeUid);
+      } else {
+        // auth_error or network_error -> KEEP CLOUD WRITE LOCKED!
+        clearUserCloudHydrated(activeUid);
+        userFetchError = fetchResult.error;
       }
     }
 
     let baseData: any = DEFAULT_INITIAL_STATE;
     if (userRaw && localBackup) {
       // Advantageously merge remote and local so that neither local nor remote progress is lost
-      const localProgInput = (localBackup as any).nyanProgress || localBackup.characters;
-      const remoteProgInput = userRaw.nyanProgress || userRaw.characters;
       const mergedProg = mergeUserProgressSafely(
-        extractProgressMap(localProgInput),
-        extractProgressMap(remoteProgInput)
+        extractBestProgressMap(localBackup),
+        extractBestProgressMap(userRaw)
       );
-      const mergedRewards = mergeRewardStates(localBackup.rewards, userRaw.rewards);
-      const mergedDiary = deduplicateDiary([...(userRaw.diary || []), ...(localBackup.diary || [])]);
-
-      // Merge inventory (favor max count)
-      const invMap = new Map();
-      for (const item of [...(localBackup.inventory || []), ...(userRaw.inventory || [])]) {
-        if (!item || !item.id) continue;
-        if (!invMap.has(item.id)) {
-          invMap.set(item.id, { ...item });
-        } else {
-          const cur = invMap.get(item.id);
-          invMap.set(item.id, { ...cur, count: Math.max(cur.count || 0, item.count || 0) });
-        }
-      }
+      const mergedRewards = mergeRewardStatesSafe(localBackup.rewards, userRaw.rewards);
+      const mergedDiary = deduplicateDiarySafe([...(userRaw.diary || []), ...(localBackup.diary || [])]);
+      const mergedInventory = mergeInventorySafe(localBackup.inventory, userRaw.inventory);
 
       baseData = {
         ...localBackup,
@@ -721,7 +785,7 @@ export async function fetchInitialCloudState(
         nyanProgress: mergedProg,
         rewards: mergedRewards,
         diary: mergedDiary,
-        inventory: Array.from(invMap.values()),
+        inventory: mergedInventory,
         stats: {
           totalTrips: Math.max(localBackup.stats?.totalTrips || 0, userRaw.stats?.totalTrips || 0),
           totalEncounters: Math.max(localBackup.stats?.totalEncounters || 0, userRaw.stats?.totalEncounters || 0),
@@ -752,14 +816,18 @@ export async function fetchInitialCloudState(
       }
     }
 
-    saveLocalBackup(reconstructed, activeUid);
+    // Only write local backup if we actually have data (don't overwrite an existing local backup with empty defaults on error)
+    if (!userFetchError || localBackup) {
+      saveLocalBackup(reconstructed, activeUid);
+    }
 
     const authError = activeUid ? getPostgrestAuthError() : null;
-    if (authError) {
+    const effectiveError = userFetchError || authError;
+    if (effectiveError) {
       connectionStatus.isConnected = false;
       connectionStatus.isOffline = true;
-      connectionStatus.masterStatus = 'synced';
-      connectionStatus.lastError = authError;
+      connectionStatus.masterStatus = masterData ? 'synced' : 'fallback_local';
+      connectionStatus.lastError = effectiveError;
       notifyStatusChange();
 
       return {
@@ -767,12 +835,12 @@ export async function fetchInitialCloudState(
         data: reconstructed,
         state: reconstructed,
         masterChanged: false,
-        masterStatus: 'synced',
+        masterStatus: masterData ? 'synced' : 'fallback_local',
         masterVersion: masterData?.version || 1,
-        isNewUser: !userRaw && !localBackup,
+        isNewUser: false, // NEVER treat fetch failure as a new user!
         isOffline: true,
-        error: authError,
-        connectionMessage: authError,
+        error: effectiveError,
+        connectionMessage: effectiveError,
       };
     }
 
@@ -790,13 +858,18 @@ export async function fetchInitialCloudState(
       masterChanged: false,
       masterStatus: 'synced',
       masterVersion: masterData?.version || 1,
-      isNewUser: !userRaw && !localBackup,
+      isNewUser: confirmedNotFound && !localBackup,
       isOffline: false,
       connectionMessage: 'Synology PostgreSQL クラウド同期完了',
     };
   } catch (err: any) {
     console.warn('[SynologySync] Initial state fetch fallback to local:', err);
-    const fallback = localBackup || DEFAULT_INITIAL_STATE;
+    if (activeUid) {
+      clearUserCloudHydrated(activeUid);
+    }
+    const fallback = localBackup
+      ? reconstructGameSaveData(localBackup, INITIAL_NYANS)
+      : DEFAULT_INITIAL_STATE;
     connectionStatus.isConnected = false;
     connectionStatus.isOffline = true;
     connectionStatus.masterStatus = 'fallback_local';
@@ -809,13 +882,53 @@ export async function fetchInitialCloudState(
       state: fallback,
       masterChanged: false,
       masterStatus: 'fallback_local',
-      isNewUser: !localBackup,
+      isNewUser: false, // NEVER treat exception as a new user!
       isOffline: true,
       masterErrorDetail: err?.message,
       error: err?.message,
-      connectionMessage: 'オフライン（端末ローカルで動作中）',
+      connectionMessage: 'オフライン（端末ローカルで動作中・クラウド上書き保護中）',
     };
   }
+}
+
+/**
+ * タブ復帰（visibilitychange）や別端末併用時の巻き戻しを防ぐため、
+ * サーバー上の最新レコードを取得して現在のメモリ状態と有利マージする。
+ */
+export async function pullAndMergeCloudState(
+  currentSave: GameSaveData
+): Promise<{ merged: GameSaveData; updated: boolean } | null> {
+  const activeUid = getActiveUserId();
+  if (!activeUid || activeUid === 'default' || activeUid === 'global') return null;
+
+  const fetchRes = await fetchUserSaveDetailed(activeUid);
+  if (fetchRes.status === 'auth_error') {
+    connectionStatus.isConnected = false;
+    connectionStatus.isOffline = true;
+    connectionStatus.lastError = fetchRes.error;
+    notifyStatusChange();
+    return null;
+  }
+  if (fetchRes.status === 'network_error') {
+    return null;
+  }
+
+  markUserCloudHydrated(activeUid);
+  if (fetchRes.status === 'not_found') {
+    return { merged: currentSave, updated: false };
+  }
+
+  const merged = mergeGameSaveWithServerRecord(currentSave, fetchRes.record);
+  saveLocalBackup(merged, activeUid);
+
+  if (connectionStatus.isOffline) {
+    connectionStatus.isConnected = true;
+    connectionStatus.isOffline = false;
+    connectionStatus.lastError = undefined;
+    notifyStatusChange();
+  }
+
+  return { merged, updated: true };
 }
 
 export function updateLastWrittenHash(_hash: string): void {}
@@ -873,6 +986,77 @@ export async function syncSaveDataToFirebase(
   return syncSaveDataToCloud(dataToSync, _isImmediate, _customConfig);
 }
 
+/**
+ * 書き込みロック（Write Gate）を通した安全なクラウド保存の共通パイプライン。
+ * 未ハイドレート状態（初回取得失敗・タイムアウト等）の場合は、
+ * いきなり上書きせず「最新サーバー状態を取得→有利マージ」に成功してから初めて保存する。
+ */
+async function guardedCloudWrite(
+  activeUid: string,
+  dataToSync: GameSaveData,
+  options: SaveUserSaveOptions = {}
+): Promise<{ success: boolean; error?: string; timestamp?: number; mergedSave?: GameSaveData }> {
+  if (!activeUid || activeUid === 'default' || activeUid === 'global') {
+    return { success: false, error: 'デフォルトユーザーはクラウド保存の対象外です' };
+  }
+
+  let effectiveSave = dataToSync;
+
+  // Write Gate: 未ハイドレートなら、まずサーバーから最新を取得して有利マージを試みる
+  if (!options.forceReset && !isUserCloudHydrated(activeUid)) {
+    if (options.keepalive) {
+      // ページ離脱時はハイドレート確認ができないため、ローカル保護のみに留めてクラウド上書きを中止
+      console.warn(`[SynologySync] 🛡️ Write Gate: "${activeUid}" は未同期のため終了時クラウド上書きを安全にスキップしました`);
+      return { success: false, error: '未同期状態のためクラウド上書きを保護停止しました' };
+    }
+
+    const hydrateRes = await fetchUserSaveDetailed(activeUid);
+    if (hydrateRes.status === 'auth_error' || hydrateRes.status === 'network_error') {
+      connectionStatus.isConnected = false;
+      connectionStatus.isOffline = true;
+      connectionStatus.lastError = hydrateRes.error;
+      notifyStatusChange();
+      console.warn(`[SynologySync] 🛡️ Write Gate: "${activeUid}" のクラウド状態未確認のため上書きを阻止しました (${hydrateRes.error})`);
+      return { success: false, error: hydrateRes.error };
+    }
+
+    markUserCloudHydrated(activeUid);
+    if (hydrateRes.status === 'found') {
+      effectiveSave = mergeGameSaveWithServerRecord(dataToSync, hydrateRes.record);
+      saveLocalBackup(effectiveSave, activeUid);
+      notifyMergedCloudSave(effectiveSave);
+    }
+  }
+
+  const res = await saveUserSaveToPostgrest(activeUid, effectiveSave, options);
+  if (!res.success) {
+    if (res.status === 401) {
+      connectionStatus.isConnected = false;
+      connectionStatus.isOffline = true;
+      connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
+      notifyStatusChange();
+    }
+    return { success: false, error: res.error };
+  }
+
+  if (res.wasMergedWithServer && res.mergedSave) {
+    saveLocalBackup(res.mergedSave, activeUid);
+    notifyMergedCloudSave(res.mergedSave);
+  }
+
+  connectionStatus.isConnected = true;
+  connectionStatus.isOffline = false;
+  connectionStatus.lastError = undefined;
+  recordAuditLog('WRITE', 'guardedCloudWrite', `user_saves/${activeUid}`);
+  recordCloudSyncTime();
+  notifyStatusChange();
+  return {
+    success: true,
+    timestamp: Date.now(),
+    mergedSave: res.mergedSave,
+  };
+}
+
 export async function syncSaveDataToCloud(
   dataToSync: GameSaveData,
   _isImmediate: boolean = false,
@@ -882,25 +1066,24 @@ export async function syncSaveDataToCloud(
   saveLocalBackup(dataToSync, activeUid);
 
   try {
-    const res = await saveUserSaveToPostgrest(activeUid, dataToSync);
-    if (!res.success) {
-      if (res.status === 401) {
-        connectionStatus.isConnected = false;
-        connectionStatus.isOffline = true;
-        connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
-        notifyStatusChange();
-      }
-      return { success: false, error: res.error };
-    }
-    connectionStatus.isConnected = true;
-    connectionStatus.isOffline = false;
-    connectionStatus.lastError = undefined;
-    recordAuditLog('WRITE', 'syncSaveDataToCloud', `user_saves/${activeUid}`);
-    recordCloudSyncTime();
-    notifyStatusChange();
-    return { success: true, timestamp: Date.now() };
+    return await guardedCloudWrite(activeUid, dataToSync);
   } catch (err: any) {
     return { success: false, error: err?.message || 'Synology保存エラー' };
+  }
+}
+
+export async function saveResetStateToCloud(
+  freshData: GameSaveData
+): Promise<{ success: boolean; error?: string; timestamp?: number }> {
+  const activeUid = getActiveUserId() || 'default';
+  saveLocalBackup(freshData, activeUid);
+  if (activeUid && activeUid !== 'default' && activeUid !== 'global') {
+    markUserCloudHydrated(activeUid);
+  }
+  try {
+    return await guardedCloudWrite(activeUid, freshData, { forceReset: true });
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Synology初期化保存エラー' };
   }
 }
 
@@ -910,32 +1093,21 @@ export async function saveOnUserAction(
 ): Promise<void> {
   const activeUid = getActiveUserId() || 'default';
   saveLocalBackup(saveData, activeUid);
-  
-  // 優位な進捗変更があれば10日分スナップショットに自動記録（1日以上前の日は最新1件のみ）
-  try {
-    saveSnapshotIfAdvantageous(activeUid, saveData);
-  } catch (err) {
-    console.warn('[SnapshotService] auto-snapshot error:', err);
-  }
 
-  await saveUserSaveToPostgrest(activeUid, saveData).then((res) => {
-    if (res?.success) {
-      if (connectionStatus.isOffline && connectionStatus.lastError) {
-        connectionStatus.isConnected = true;
-        connectionStatus.isOffline = false;
-        connectionStatus.lastError = undefined;
-        notifyStatusChange();
-      }
-      recordCloudSyncTime();
-    } else if (res?.status === 401) {
-      connectionStatus.isConnected = false;
-      connectionStatus.isOffline = true;
-      connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
-      notifyStatusChange();
-    }
-  }).catch((e) => {
+  // クラウド保存を先に直列実行し、完了後に優位変更スナップショットを記録（レースコンディション根絶）
+  const writeRes = await guardedCloudWrite(activeUid, saveData).catch((e) => {
     console.warn('[SynologySync] saveOnUserAction background notice:', e);
+    return { success: false as const, mergedSave: undefined };
   });
+
+  // 優位な進捗変更があれば10日分スナップショットに自動記録（未同期状態では空スナップショットを作らない）
+  if (isUserCloudHydrated(activeUid)) {
+    try {
+      saveSnapshotIfAdvantageous(activeUid, writeRes.mergedSave || saveData);
+    } catch (err) {
+      console.warn('[SnapshotService] auto-snapshot error:', err);
+    }
+  }
 }
 
 export async function saveOnAppExit(
@@ -945,22 +1117,17 @@ export async function saveOnAppExit(
   const activeUid = getActiveUserId() || 'default';
   saveLocalBackup(saveData, activeUid);
 
+  if (!isUserCloudHydrated(activeUid)) {
+    return;
+  }
+
   try {
     saveSnapshotIfAdvantageous(activeUid, saveData, 'アプリ終了時セーブ');
   } catch (err) {
     console.warn('[SnapshotService] exit-snapshot error:', err);
   }
 
-  await saveUserSaveToPostgrest(activeUid, saveData).then((res) => {
-    if (res?.success) {
-      recordCloudSyncTime();
-    } else if (res?.status === 401) {
-      connectionStatus.isConnected = false;
-      connectionStatus.isOffline = true;
-      connectionStatus.lastError = res.error || POSTGREST_AUTH_ERROR_MESSAGE;
-      notifyStatusChange();
-    }
-  }).catch(() => {});
+  await guardedCloudWrite(activeUid, saveData, { keepalive: true }).catch(() => {});
 }
 
 export async function saveGlobalAsobiList(

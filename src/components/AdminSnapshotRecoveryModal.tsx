@@ -49,9 +49,12 @@ import {
 } from '../services/snapshotService';
 import {
   saveUserSaveToPostgrest,
-  fetchUserSaveFromPostgrest,
+  fetchUserSaveDetailed,
 } from '../services/postgrestUserService';
-import { mergeRewardStates, deduplicateDiary } from '../services/cloudSync';
+import {
+  mergeGameSaveWithServerRecord,
+  createCompactLocalSave,
+} from '../utils/dataSeparation';
 import confetti from '../utils/confetti';
 
 interface AdminSnapshotRecoveryModalProps {
@@ -94,34 +97,32 @@ export const AdminSnapshotRecoveryModal: React.FC<AdminSnapshotRecoveryModalProp
   // 今日の日付文字列
   const todayStr = useMemo(() => getLocalDateString(), []);
 
-  // スナップショット一覧の読み込み（クラウドDB優先フェッチ）
+  // スナップショット一覧の読み込み（クラウドDB不変履歴 + スナップショット優先フェッチ）
   const loadSnapshots = useCallback(async () => {
     setIsLoading(true);
     try {
-      // 1. クラウドDB (Synology PostgreSQL) から最新レコードを直接フェッチ
-      const cloudRecord = await fetchUserSaveFromPostgrest(userId);
+      // 1. クラウドDB (Synology PostgreSQL) から最新レコードを厳密ステータス付きでフェッチ
+      const fetchRes = await fetchUserSaveDetailed(userId);
       let activeSave = currentSaveData;
-      if (cloudRecord) {
-        // クラウドDBの最新進捗から完全なセーブデータ構造を復元
-        const cloudProgress = cloudRecord.nyan_progress || {};
-        activeSave = {
-          ...currentSaveData,
-          version: cloudRecord.version || currentSaveData.version,
-          diary: cloudRecord.diary || currentSaveData.diary,
-          rewards: cloudRecord.rewards || currentSaveData.rewards,
-          stats: cloudRecord.stats || currentSaveData.stats,
-          inventory: cloudRecord.inventory || currentSaveData.inventory,
-          nyanProgress: cloudProgress,
-          kenchiko: cloudRecord.raw_save?.kenchiko || currentSaveData.kenchiko,
-        };
+      if (fetchRes.status === 'found') {
+        activeSave = mergeGameSaveWithServerRecord(currentSaveData, fetchRes.record);
+      } else if (fetchRes.status === 'auth_error') {
+        setActionMessage({
+          type: 'error',
+          text: fetchRes.error || 'データ同期設定でAuth Tokenを設定してください。ローカル保存分のみ表示しています。',
+        });
+      } else if (fetchRes.status === 'network_error') {
+        setActionMessage({
+          type: 'error',
+          text: `クラウドDBに接続できませんでした（${fetchRes.error || '通信エラー'}）。ローカル保存分のみ表示しています。`,
+        });
       }
 
-      // 2. クラウドDBを正本としてスナップショット一覧を取得（なければ最新クラウドセーブから自動記録）
+      // 2. 不変DB自動履歴 (api.user_save_history) + クラウド/ローカルスナップショットを統合取得
       const list = await fetchSnapshotsForUser(userId, activeSave);
       setSnapshots(list);
     } catch (e) {
       console.error('Error loading snapshots from cloud DB:', e);
-      // フォールバック: ローカルストレージ
       const list = getSnapshotsForUser(userId);
       setSnapshots(list);
     } finally {
@@ -283,48 +284,41 @@ export const AdminSnapshotRecoveryModal: React.FC<AdminSnapshotRecoveryModalProp
     reader.readAsText(file);
   };
 
-  // 復旧の実行（ローカルデータと安全マージ）
+  // 復旧の実行（ローカルデータ・最新クラウドデータと安全マージ）
   const executeRestore = async (snap: GameSaveSnapshot) => {
     setIsRestoring(true);
     setActionMessage(null);
     try {
-      // 1. 最新のクラウド進捗を取得してローカルデータと統合
+      // 1. 最新のクラウド進捗を取得してローカルデータと安全統合
       let baseSave = currentSaveData;
       try {
-        const cloudRecord = await fetchUserSaveFromPostgrest(userId);
-        if (cloudRecord) {
-          baseSave = {
-            ...currentSaveData,
-            diary: deduplicateDiary([...(cloudRecord.diary || []), ...(currentSaveData.diary || [])]),
-            rewards: mergeRewardStates(currentSaveData.rewards, cloudRecord.rewards),
-            nyanProgress: { ...(cloudRecord.nyan_progress || {}), ...(currentSaveData.nyanProgress || {}) },
-            stats: {
-              totalTrips: Math.max(currentSaveData.stats?.totalTrips || 0, cloudRecord.stats?.totalTrips || 0),
-              totalEncounters: Math.max(currentSaveData.stats?.totalEncounters || 0, cloudRecord.stats?.totalEncounters || 0),
-              totalNapMinutes: Math.max(currentSaveData.stats?.totalNapMinutes || 0, cloudRecord.stats?.totalNapMinutes || 0),
-              totalSnacksEaten: Math.max(currentSaveData.stats?.totalSnacksEaten || 0, cloudRecord.stats?.totalSnacksEaten || 0),
-            },
-          };
+        const cloudFetch = await fetchUserSaveDetailed(userId);
+        if (cloudFetch.status === 'found') {
+          baseSave = mergeGameSaveWithServerRecord(currentSaveData, cloudFetch.record);
         }
       } catch (cloudErr) {
         console.warn('Could not fetch cloud save during restore preparation:', cloudErr);
       }
 
-      // 2. ローカルデータ・クラウドデータと安全マージ
+      // 2. ローカルデータ・クラウドデータとスナップショットを有利マージ
       const { mergedSave, diffSummary } = restoreSnapshotWithLocalMerge(
         baseSave,
         snap.saveData,
         characters
       );
 
-      // 2. React親ステートを即時更新
+      // 3. React親ステートを即時更新
       onUpdateSaveData(() => mergedSave, true);
 
-      // 3. LocalStorage を即時更新
-      const localKey = `kenchiko_save_state_user_${userId}`;
-      localStorage.setItem(localKey, JSON.stringify(mergedSave));
+      // 4. LocalStorage を軽量コンパクト形式で即時更新（容量超過防止）
+      try {
+        const localKey = `kenchiko_save_state_user_${userId}`;
+        localStorage.setItem(localKey, JSON.stringify(createCompactLocalSave(mergedSave)));
+      } catch (storageErr) {
+        console.warn('Compact local save warning during restore:', storageErr);
+      }
 
-      // 4. Synology PostgREST へ即座にプッシュ同期
+      // 5. Synology PostgREST へ安全RPC/有利マージで即座にプッシュ同期
       const syncRes = await saveUserSaveToPostgrest(userId, mergedSave).catch((err) => {
         console.warn('Synology PostgREST sync returned warning during restore:', err);
         return { success: false, error: err?.message || String(err) };
@@ -333,14 +327,14 @@ export const AdminSnapshotRecoveryModal: React.FC<AdminSnapshotRecoveryModalProp
         setActionMessage({ type: 'error', text: `ローカルには復旧しましたが、クラウド同期に失敗しました: ${syncRes.error}` });
       }
 
-      // 5. 復旧アクション自体のスナップショットも記録
+      // 6. 復旧アクション自体のスナップショットも記録
       saveSnapshotIfAdvantageous(
         userId,
         mergedSave,
         `スナップショット復旧（${snap.dateStr} ${snap.timeStr} 分を安全マージ）`
       );
 
-      // 6. 結果表示 & 紙吹雪
+      // 7. 結果表示 & 紙吹雪
       setRestoreResult({ snapshot: snap, summary: diffSummary });
       setConfirmRestoreSnap(null);
       confetti();
@@ -564,6 +558,12 @@ export const AdminSnapshotRecoveryModal: React.FC<AdminSnapshotRecoveryModalProp
                               <Clock className="w-3.5 h-3.5 text-amber-700" />
                               {snap.timeStr}
                             </span>
+                            {snap.source === 'db_history' && (
+                              <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-900 font-bold text-[10px] border border-indigo-300 flex items-center gap-1">
+                                <ShieldCheck className="w-3 h-3 text-indigo-600" />
+                                DB不変履歴{snap.revision ? ` rev.${snap.revision}` : ''}
+                              </span>
+                            )}
                             <span className="px-2.5 py-0.5 rounded-md bg-amber-50 text-amber-800 text-xs font-semibold border border-amber-200">
                               {snap.reason}
                             </span>
@@ -625,13 +625,15 @@ export const AdminSnapshotRecoveryModal: React.FC<AdminSnapshotRecoveryModalProp
                             <RotateCcw className="w-3.5 h-3.5" />
                             ローカルと安全マージ復旧
                           </button>
-                          <button
-                            onClick={(e) => handleDeleteSnapshot(snap, e)}
-                            className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-100 transition-colors"
-                            title="スナップショットを削除"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {snap.source !== 'db_history' && (
+                            <button
+                              onClick={(e) => handleDeleteSnapshot(snap, e)}
+                              className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-100 transition-colors"
+                              title="スナップショットを削除"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
